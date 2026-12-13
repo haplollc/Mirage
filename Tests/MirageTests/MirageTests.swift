@@ -9,7 +9,7 @@
 //
 //  Heavy-test usage:
 //      MIRAGE_TEST_MODELS_DIR=/path/to/dir \
-//          swift test --filter HeavyIntegrationTests
+//          swift test --filter MirageHeavyIntegrationTests
 //  The directory must contain:
 //      diffusion.gguf          (any sd.cpp-compatible diffusion model)
 //      vae.safetensors         (optional)
@@ -18,6 +18,7 @@
 
 import XCTest
 import CoreGraphics
+import CMirage
 @testable import Mirage
 
 // MARK: - Fast smoke tests
@@ -26,9 +27,68 @@ final class MirageSmokeTests: XCTestCase {
 
     func testNativeVersionStringIsWellFormed() {
         let v = Mirage.nativeVersion
-        XCTAssertFalse(v.isEmpty, "native version string is empty")
+        XCTAssertEqual(v, "0.4.1", "Rebuild the native engine with Scripts/build-xcframework.sh")
         // Expect MAJOR.MINOR.PATCH.
         XCTAssertEqual(v.split(separator: ".").count, 3, "version not in semver shape: \(v)")
+    }
+
+    func testRejectUnrepresentableAndNonfiniteInputs() throws {
+        XCTAssertEqual(GenerationRequest(prompt: "Test").steps, 8)
+        XCTAssertNoThrow(try GenerationRequest(prompt: "Test", customSigmas: [1, 0.9, 0]).validate())
+        XCTAssertThrowsError(try GenerationRequest(prompt: "Test", width: Int.max).validate())
+        XCTAssertThrowsError(try GenerationRequest(prompt: "Test", steps: Int.min).validate())
+        XCTAssertThrowsError(try GenerationRequest(prompt: "Test", cfgScale: .nan).validate())
+        XCTAssertThrowsError(try GenerationRequest(prompt: "Test", flowShift: .infinity).validate())
+        XCTAssertThrowsError(try GenerationRequest(prompt: "Test\0hidden").validate())
+        for values: [Float] in [[], [1], [1, 0.5], [1, 0.5, 0.8, 0], [.infinity, 0], [.nan, 0]] {
+            XCTAssertThrowsError(try GenerationRequest(prompt: "Test", customSigmas: values).validate())
+        }
+        XCTAssertNoThrow(try VideoGenerationRequest(prompt: "Test").validate())
+        XCTAssertThrowsError(try VideoGenerationRequest(prompt: "Test", frames: 14).validate())
+        XCTAssertThrowsError(try VideoGenerationRequest(prompt: "Test", frames: Int.max).validate())
+        XCTAssertThrowsError(try VideoGenerationRequest(prompt: "Test", vaeTileSize: Int.max).validate())
+        XCTAssertThrowsError(try VideoGenerationRequest(prompt: "Test", width: 4096, height: 4096, frames: 257).validate())
+    }
+
+    func testImagesOutliveNativeFrameSetAndFreeUnclaimedFrames() throws {
+        let images: [CGImage] = try {
+            let set = try XCTUnwrap(calloc(1, MemoryLayout<mirage_frame_set>.stride))
+                .bindMemory(to: mirage_frame_set.self, capacity: 1)
+            let frames = try XCTUnwrap(calloc(3, MemoryLayout<mirage_image>.stride))
+                .bindMemory(to: mirage_image.self, capacity: 3)
+            set.pointee = mirage_frame_set(count: 3, frames: frames)
+            defer { mirage_free_frames(set) }
+            var taken: [CGImage] = []
+            for i in 0..<3 {
+                let channels = i + 3
+                let pixels = try XCTUnwrap(malloc(channels * 4)).bindMemory(to: UInt8.self, capacity: channels * 4)
+                memset(pixels, Int32(i + 1), channels * 4)
+                frames[i] = mirage_image(width: 2, height: 2, channels: Int32(channels), pixels: pixels)
+                if i == 2 {
+                    XCTAssertNil(Engine.makeCGImage(taking: &frames[i]))
+                    XCTAssertNotNil(frames[i].pixels)
+                } else {
+                    taken.append(try XCTUnwrap(Engine.makeCGImage(taking: &frames[i])))
+                    XCTAssertNil(frames[i].pixels)
+                    XCTAssertNil(Engine.makeCGImage(taking: &frames[i]))
+                }
+            }
+            return taken
+        }()
+        for (i, image) in images.enumerated() {
+            let bytes = try XCTUnwrap(image.dataProvider?.data) as Data
+            XCTAssertEqual(bytes, Data(repeating: UInt8(i + 1), count: (i + 3) * 4))
+            XCTAssertNotNil(image.pngData())
+        }
+    }
+
+    func testCancelQueuedGenerationDoesNotEnterNativeCode() throws {
+        let signal = SamplingCancellation()
+        signal.cancel()
+        let unused = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+        XCTAssertThrowsError(try signal.perform(on: unused) { XCTFail("Should not start") }) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
     }
 
     func testLoadingMissingModelReportsError() async {
@@ -77,7 +137,8 @@ final class MirageHeavyIntegrationTests: XCTestCase {
             "text-encoder.gguf",
             "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
         ])
-        return ModelFiles(diffusionModel: diffusion, vae: vae, textEncoder: llm)
+        return ModelFiles(diffusionModel: diffusion, vae: vae, textEncoder: llm,
+                          taeDecoder: find(["taef1.safetensors"]))
     }
 
     /// Loads the engine. Pure load test — no generation. Catches model
@@ -105,17 +166,49 @@ final class MirageHeavyIntegrationTests: XCTestCase {
         XCTAssertEqual(img.width, 256)
         XCTAssertEqual(img.height, 256)
 
-        // Save to disk so a human can eyeball it after a heavy run.
-        if let data = img.pngData() {
-            let out = FileManager.default.temporaryDirectory
-                .appendingPathComponent("kiln-tiny.png")
-            try? data.write(to: out)
-            print("[MirageTests] saved smoke output → \(out.path)")
+        let data = try XCTUnwrap(img.pngData())
+        XCTAssertGreaterThan(data.count, 1_000)
+        if let path = ProcessInfo.processInfo.environment["MIRAGE_TEST_OUTPUT"] {
+            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
     }
 
-    /// Deterministic-seed test: same seed → identical pixel buffer twice
-    /// in a row. Guards against non-reproducible sampler paths.
+    func testFullDecoderWithMetal() async throws {
+        var models = try resolveModels()
+        models.taeDecoder = nil
+        let engine = try Engine(models: models, decodeOnMetal: true)
+        let image = try await engine.generate(.init(prompt: "A green leaf", width: 256, height: 256, steps: 2, seed: 74))
+        XCTAssertEqual(image.width, 256)
+        XCTAssertGreaterThan(try XCTUnwrap(image.pngData()).count, 1_000)
+    }
+
+    func testCancellationAndNextGeneration() async throws {
+        let engine = try Engine(models: resolveModels())
+        let firstStep = expectation(description: "denoising started")
+        firstStep.assertForOverFulfill = false
+        Mirage.setProgressCallback { step, total, _ in
+            if step == 1 && total == 12 { firstStep.fulfill() }
+        }
+        defer { Mirage.setProgressCallback(nil) }
+        let task = Task {
+            try await engine.generate(GenerationRequest(prompt: "A blue circle", width: 256, height: 256,
+                                                        steps: 12, seed: 124))
+        }
+        await fulfillment(of: [firstStep], timeout: 240)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Stopped request unexpectedly completed")
+        } catch is CancellationError { }
+        Mirage.setProgressCallback(nil)
+        let image = try await engine.generate(GenerationRequest(prompt: "A red circle", width: 256, height: 256,
+                                                               steps: 2, seed: 125))
+        XCTAssertEqual(image.width, 256)
+        XCTAssertNotNil(image.pngData())
+    }
+
+    /// Metal kernels can differ at the last few bits. Check pixel differences
+    /// as well as shape and PNG payload size.
     func testFixedSeedIsDeterministic() async throws {
         let models = try resolveModels()
         let engine = try Engine(models: models)
@@ -133,6 +226,11 @@ final class MirageHeavyIntegrationTests: XCTestCase {
         // We don't assert byte-identical because GPU non-determinism is
         // a real thing — but the dimensions and a rough sanity check on
         // payload size are within scope.
+        let lhs = try XCTUnwrap(a.dataProvider?.data) as Data
+        let rhs = try XCTUnwrap(b.dataProvider?.data) as Data
+        XCTAssertEqual(lhs.count, rhs.count)
+        let difference = zip(lhs, rhs).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        XCTAssertLessThan(Double(difference) / Double(lhs.count), 12)
         let aBytes = a.pngData()?.count ?? 0
         let bBytes = b.pngData()?.count ?? 0
         XCTAssertGreaterThan(aBytes, 1000, "image looks suspiciously small")

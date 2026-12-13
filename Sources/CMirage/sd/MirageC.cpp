@@ -45,12 +45,18 @@ struct mirage_ctx {
 
 namespace {
 
-// Funnel every sd.cpp / ggml log line into the iOS device console with a
-// recognisable prefix. Without this, GGML's error logs (compile failures,
-// shape mismatches, etc.) go to plain stderr and get lost in the noise
-// from sd.cpp's progress bars on iPhone.
+// Native logs may include prompts and local paths. Do not mirror them
+// into the device log unless a developer has explicitly requested a trace.
+bool native_logging_enabled() {
+    static const bool enabled = []() {
+        const char *value = std::getenv("MIRAGE_DEBUG_LOG");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 void mirage_sd_log_cb(enum sd_log_level_t level, const char* text, void* /*data*/) {
-    if (!text) return;
+    if (!text || !native_logging_enabled()) return;
     const char* tag = "info";
     switch (level) {
         case SD_LOG_ERROR: tag = "ERR "; break;
@@ -65,7 +71,7 @@ void mirage_sd_log_cb(enum sd_log_level_t level, const char* text, void* /*data*
 }
 
 void mirage_ggml_log_cb(enum ggml_log_level level, const char* text, void* /*data*/) {
-    if (!text) return;
+    if (!text || !native_logging_enabled()) return;
     const char* tag = "info";
     switch (level) {
         case GGML_LOG_LEVEL_ERROR: tag = "ERR "; break;
@@ -79,31 +85,43 @@ void mirage_ggml_log_cb(enum ggml_log_level level, const char* text, void* /*dat
     fflush(stderr);
 }
 
-bool g_log_cb_installed = false;
+std::once_flag g_native_setup;
+void mirage_sd_progress_trampoline(int step, int steps, float time_s, void*);
+
+void release_outputs(sd_image_t* result, int count) {
+    if (!result) return;
+    for (int i = 0; i < count; ++i) std::free(result[i].data);
+    std::free(result);
+}
+
+bool valid_frame(const sd_image_t& frame) {
+    return frame.data && frame.width > 0 && frame.width <= 16384 &&
+           frame.height > 0 && frame.height <= 16384 &&
+           (frame.channel == 3 || frame.channel == 4);
+}
 
 } // namespace
 
 extern "C" mirage_ctx* mirage_ctx_create(const mirage_model_paths* paths) {
+    return mirage_ctx_create_with_decoder(paths, false);
+}
+
+extern "C" mirage_ctx* mirage_ctx_create_with_decoder(const mirage_model_paths* paths, bool metal_decoder) {
     if (!paths || !paths->diffusion_model_path) {
         set_last_error("mirage_ctx_create: diffusion_model_path is required");
         return nullptr;
     }
 
-    if (!g_log_cb_installed) {
+    std::call_once(g_native_setup, [] {
         sd_set_log_callback(mirage_sd_log_cb, nullptr);
         ggml_log_set(mirage_ggml_log_cb, nullptr);
-        g_log_cb_installed = true;
-    }
+        sd_set_progress_callback(mirage_sd_progress_trampoline, nullptr);
 
 #if TARGET_OS_IPHONE
-    // Split Metal graphs across command buffers on iOS. With the default
-    // single command buffer, one video-DiT sampling step runs the GPU for
-    // tens of seconds uninterrupted — the iOS GPU watchdog kills it (seen
-    // as a whole-device crash mid-generation on iPhone 17 Pro Max). Eight
-    // shorter buffers keep each submission comfortably under the watchdog.
-    // setenv-without-overwrite so a debug override still wins.
-    setenv("GGML_METAL_N_CB", "32", 0);
+        // Split long iOS Metal graphs across command buffers.
+        setenv("GGML_METAL_N_CB", "32", 0);
 #endif
+    });
 
     // Build a default sd_ctx_params and override only what we expose.
     sd_ctx_params_t p;
@@ -139,7 +157,7 @@ extern "C" mirage_ctx* mirage_ctx_create(const mirage_model_paths* paths) {
     //
     // `diffusion_flash_attn` + `diffusion_conv_direct`: reduce attention +
     // conv working memory.
-    p.backend        = "te=cpu,vae=cpu,controlnet=cpu";
+    p.backend = metal_decoder ? "te=cpu,controlnet=cpu" : "te=cpu,vae=cpu,controlnet=cpu";
 #if TARGET_OS_IPHONE
     p.params_backend = "all=cpu,te=disk";
 #else
@@ -150,13 +168,18 @@ extern "C" mirage_ctx* mirage_ctx_create(const mirage_model_paths* paths) {
     if (const char* override_backend = getenv("MIRAGE_BACKEND")) {
         p.backend = override_backend;
     }
+#if TARGET_OS_SIMULATOR
+    // Simulator's shared-memory Metal backend can trap before returning
+    // an allocation error. Device and Mac builds retain Metal acceleration.
+    p.backend = "cpu";
+#endif
     p.enable_mmap           = true;
     p.diffusion_flash_attn  = true;
     p.diffusion_conv_direct = true;
 
     // Log the resolved params before handing them to sd.cpp so we can verify
     // from the device console which knobs actually took effect.
-    if (char* dump = sd_ctx_params_to_str(&p)) {
+    if (char* dump = native_logging_enabled() ? sd_ctx_params_to_str(&p) : nullptr) {
         fprintf(stderr, "[mirage] sd_ctx_params resolved:\n%s\n", dump);
         free(dump);
     }
@@ -176,6 +199,10 @@ extern "C" void mirage_ctx_free(mirage_ctx* ctx) {
     if (!ctx) return;
     if (ctx->sd) free_sd_ctx(ctx->sd);
     delete ctx;
+}
+
+extern "C" void mirage_ctx_cancel(mirage_ctx* ctx) {
+    if (ctx && ctx->sd) sd_cancel_generation(ctx->sd, SD_CANCEL_ALL);
 }
 
 // MARK: - Generation
@@ -212,45 +239,25 @@ extern "C" mirage_image* mirage_generate(mirage_ctx* ctx, const mirage_gen_param
 
     sd_image_t* result = nullptr;
     int num_images = 0;
-    if (!generate_image(ctx->sd, &g, &result, &num_images) || !result || num_images <= 0) {
-        if (result) std::free(result);
+    if (!generate_image(ctx->sd, &g, &result, &num_images) ||
+        !result || num_images <= 0 || !valid_frame(result[0])) {
+        release_outputs(result, num_images);
         set_last_error("generate_image failed");
         return nullptr;
     }
 
     auto* img = static_cast<mirage_image*>(std::malloc(sizeof(mirage_image)));
     if (!img) {
+        release_outputs(result, num_images);
         set_last_error("mirage_generate: out of memory allocating image struct");
-        for (int i = 0; i < num_images; ++i) {
-            if (result[i].data) std::free(result[i].data);
-        }
-        std::free(result);
         return nullptr;
     }
-
     img->width = result[0].width;
     img->height = result[0].height;
     img->channels = result[0].channel;
-    const size_t bytes = static_cast<size_t>(img->width) *
-                         static_cast<size_t>(img->height) *
-                         static_cast<size_t>(img->channels);
-    img->pixels = static_cast<uint8_t*>(std::malloc(bytes));
-    if (!img->pixels) {
-        set_last_error("mirage_generate: out of memory allocating pixel buffer");
-        for (int i = 0; i < num_images; ++i) {
-            if (result[i].data) std::free(result[i].data);
-        }
-        std::free(result);
-        std::free(img);
-        return nullptr;
-    }
-    std::memcpy(img->pixels, result[0].data, bytes);
-
-    for (int i = 0; i < num_images; ++i) {
-        if (result[i].data) std::free(result[i].data);
-    }
-    std::free(result);
-
+    img->pixels = result[0].data;
+    result[0].data = nullptr;
+    release_outputs(result, num_images);
     return img;
 }
 
@@ -267,7 +274,7 @@ extern "C" bool mirage_supports_video(mirage_ctx* ctx) {
     return sd_ctx_supports_video_generation(ctx->sd);
 }
 
-extern "C" mirage_video* mirage_generate_video(mirage_ctx* ctx, const mirage_video_params* params) {
+extern "C" mirage_frame_set* mirage_generate_frames(mirage_ctx* ctx, const mirage_video_params* params) {
     if (!ctx || !ctx->sd) {
         set_last_error("mirage_generate_video: invalid context");
         return nullptr;
@@ -289,11 +296,11 @@ extern "C" mirage_video* mirage_generate_video(mirage_ctx* ctx, const mirage_vid
     v.height          = params->height > 0 ? params->height : 320;
     // Wan's VAE compresses time 4x — the frame count must be 4n+1. Round
     // down to the nearest legal count rather than failing the whole run.
-    int32_t frames = params->frames > 0 ? params->frames : 13;
-    if (frames > 1 && (frames - 1) % 4 != 0) {
-        frames = ((frames - 1) / 4) * 4 + 1;
+    int32_t frame_count = params->frames > 0 ? params->frames : 13;
+    if (frame_count > 1 && (frame_count - 1) % 4 != 0) {
+        frame_count = ((frame_count - 1) / 4) * 4 + 1;
     }
-    v.video_frames = frames;
+    v.video_frames = frame_count;
     v.sample_params.sample_steps     = params->steps > 0 ? params->steps : 20;
     v.sample_params.guidance.txt_cfg = params->cfg_scale > 0 ? params->cfg_scale : 6.0f;
     v.sample_params.sample_method    = EULER_SAMPLE_METHOD;
@@ -333,53 +340,68 @@ extern "C" mirage_video* mirage_generate_video(mirage_ctx* ctx, const mirage_vid
     // branch (MiniMax H3) simply skip audio decode.
     if (!generate_video(ctx->sd, &v, &result, &num_frames, nullptr, nullptr) ||
         !result || num_frames <= 0) {
-        if (result) std::free(result);
+        release_outputs(result, num_frames);
         set_last_error("generate_video failed");
         return nullptr;
     }
 
-    const int32_t w = static_cast<int32_t>(result[0].width);
-    const int32_t h = static_cast<int32_t>(result[0].height);
-    const int32_t c = static_cast<int32_t>(result[0].channel);
-    const size_t frame_bytes = static_cast<size_t>(w) * h * c;
-
-    auto free_result = [&]() {
-        for (int i = 0; i < num_frames; ++i) {
-            if (result[i].data) std::free(result[i].data);
-        }
-        std::free(result);
-    };
-
-    auto* video = static_cast<mirage_video*>(std::malloc(sizeof(mirage_video)));
-    if (!video) {
-        set_last_error("mirage_generate_video: out of memory allocating video struct");
-        free_result();
-        return nullptr;
-    }
-    video->width       = w;
-    video->height      = h;
-    video->channels    = c;
-    video->frame_count = num_frames;
-    video->pixels      = static_cast<uint8_t*>(std::malloc(frame_bytes * num_frames));
-    if (!video->pixels) {
-        set_last_error("mirage_generate_video: out of memory allocating frame buffer");
-        free_result();
-        std::free(video);
-        return nullptr;
-    }
     for (int i = 0; i < num_frames; ++i) {
-        // Frames should be homogeneous; guard anyway so a short frame can't
-        // read out of bounds.
-        if (result[i].data &&
-            result[i].width == result[0].width &&
-            result[i].height == result[0].height &&
-            result[i].channel == result[0].channel) {
-            std::memcpy(video->pixels + frame_bytes * i, result[i].data, frame_bytes);
-        } else {
-            std::memset(video->pixels + frame_bytes * i, 0, frame_bytes);
+        if (!valid_frame(result[i]) || result[i].width != result[0].width ||
+            result[i].height != result[0].height || result[i].channel != result[0].channel) {
+            release_outputs(result, num_frames);
+            set_last_error("Video has inconsistent or missing frames");
+            return nullptr;
         }
     }
-    free_result();
+    auto* frames = static_cast<mirage_frame_set*>(std::calloc(1, sizeof(mirage_frame_set)));
+    if (!frames || !(frames->frames = static_cast<mirage_image*>(std::calloc(num_frames, sizeof(mirage_image))))) {
+        std::free(frames);
+        release_outputs(result, num_frames);
+        set_last_error("Out of memory allocating frame descriptors");
+        return nullptr;
+    }
+    frames->count = num_frames;
+    for (int i = 0; i < num_frames; ++i) {
+        auto& frame = frames->frames[i];
+        frame.width = result[i].width;
+        frame.height = result[i].height;
+        frame.channels = result[i].channel;
+        frame.pixels = result[i].data;
+        result[i].data = nullptr;
+    }
+    release_outputs(result, num_frames);
+    return frames;
+}
+
+extern "C" void mirage_free_frames(mirage_frame_set* frames) {
+    if (!frames) return;
+    for (int i = 0; i < frames->count; ++i) std::free(frames->frames[i].pixels);
+    std::free(frames->frames);
+    std::free(frames);
+}
+
+// Keep the packed C API for existing callers. Swift adopts individual frames.
+extern "C" mirage_video* mirage_generate_video(mirage_ctx* ctx, const mirage_video_params* params) {
+    auto* set = mirage_generate_frames(ctx, params);
+    if (!set) return nullptr;
+    auto* video = static_cast<mirage_video*>(std::malloc(sizeof(mirage_video)));
+    const auto& first = set->frames[0];
+    const size_t stride = static_cast<size_t>(first.width) * first.height * first.channels;
+    if (!video || SIZE_MAX / stride < static_cast<size_t>(set->count) ||
+        !(video->pixels = static_cast<uint8_t*>(std::malloc(stride * set->count)))) {
+        std::free(video);
+        mirage_free_frames(set);
+        set_last_error("Out of memory allocating packed video");
+        return nullptr;
+    }
+    video->width = first.width;
+    video->height = first.height;
+    video->channels = first.channels;
+    video->frame_count = set->count;
+    for (int i = 0; i < set->count; ++i) {
+        std::memcpy(video->pixels + i * stride, set->frames[i].pixels, stride);
+    }
+    mirage_free_frames(set);
     return video;
 }
 
@@ -396,37 +418,40 @@ extern "C" const char* mirage_last_error(void) {
 }
 
 extern "C" const char* mirage_version(void) {
-    return "0.4.0";
+    return "0.4.1";
 }
 
 // MARK: - Progress callback
 
 namespace {
 
+std::mutex g_progress_mutex;
 mirage_progress_cb g_progress_cb = nullptr;
 void*              g_progress_user_data = nullptr;
 
 void mirage_sd_progress_trampoline(int step, int steps, float time_s, void* /*data*/) {
-    if (g_progress_cb) {
-        g_progress_cb(step, steps, time_s, g_progress_user_data);
+    mirage_progress_cb callback;
+    void* data;
+    {
+        std::lock_guard<std::mutex> lock(g_progress_mutex);
+        callback = g_progress_cb;
+        data = g_progress_user_data;
     }
+    if (callback) callback(step, steps, time_s, data);
 }
 
 } // namespace
 
 extern "C" void mirage_set_progress_callback(mirage_progress_cb cb, void* user_data) {
+    std::lock_guard<std::mutex> lock(g_progress_mutex);
     g_progress_cb = cb;
     g_progress_user_data = user_data;
-    // sd.cpp accepts NULL to clear too.
-    sd_set_progress_callback(cb ? mirage_sd_progress_trampoline : nullptr, nullptr);
 }
 
 
 // MARK: - Upscaling (ESRGAN)
 //
-// Thin bridge over sd.cpp's upscaler_ctx_t. The Swift side traffics in
-// RGBA8 (matching mirage_image); sd.cpp's ESRGAN wants RGB8, so both
-// directions convert here, keeping the ABI a single pixel format.
+// Swift supplies RGBA8. sd.cpp accepts and returns packed RGB8.
 
 struct mirage_upscaler {
     upscaler_ctx_t* ctx;
@@ -436,12 +461,12 @@ extern "C" mirage_upscaler* mirage_upscaler_create(const char* esrgan_path, int3
     if (!esrgan_path) return nullptr;
     // Default backend placement (Metal): ESRGAN weights are ~65MB — keep
     // them resident for speed. direct=false: standard conv path.
+    const char* backend = TARGET_OS_SIMULATOR ? "cpu" : nullptr;
     upscaler_ctx_t* ctx = new_upscaler_ctx(esrgan_path,
                                            /*direct=*/false,
                                            /*n_threads=*/-1,
                                            tile_size,
-                                           /*backend=*/nullptr,
-                                           /*params_backend=*/nullptr);
+                                           backend, backend);
     if (!ctx) {
         set_last_error("new_upscaler_ctx returned NULL — bad path or unsupported arch");
         return nullptr;
@@ -461,7 +486,11 @@ extern "C" mirage_image* mirage_upscale(mirage_upscaler* up,
                                         int32_t width,
                                         int32_t height,
                                         int32_t factor) {
-    if (!up || !up->ctx || !rgba || width <= 0 || height <= 0) return nullptr;
+    if (!up || !up->ctx || !rgba || width <= 0 || height <= 0 ||
+        width > 4096 || height > 4096 || factor < 1 || factor > 4) {
+        set_last_error("Invalid upscaler input or scale");
+        return nullptr;
+    }
 
     // RGBA8 → RGB8 for sd.cpp.
     const size_t n = (size_t)width * height;
@@ -478,30 +507,22 @@ extern "C" mirage_image* mirage_upscale(mirage_upscaler* up,
     int num_out = 0;
     bool ok = upscale(up->ctx, in, (uint32_t)factor, &outs, &num_out);
     free(rgb);
-    if (!ok || !outs || num_out <= 0 || !outs[0].data) {
-        if (outs) free(outs);
+    if (!ok || !outs || num_out <= 0 || !valid_frame(outs[0])) {
+        release_outputs(outs, num_out);
         set_last_error("upscale failed");
         return nullptr;
     }
-    sd_image_t out = outs[0];
-
-    // RGB8 → RGBA8 mirage_image (Swift hands this straight to CGImage).
-    auto* img = (mirage_image*)malloc(sizeof(mirage_image));
-    const size_t on = (size_t)out.width * out.height;
-    img->width = (int32_t)out.width;
-    img->height = (int32_t)out.height;
-    img->channels = 4;
-    img->pixels = (uint8_t*)malloc(on * 4);
-    for (size_t i = 0; i < on; i++) {
-        img->pixels[i * 4 + 0] = out.data[i * 3 + 0];
-        img->pixels[i * 4 + 1] = out.data[i * 3 + 1];
-        img->pixels[i * 4 + 2] = out.data[i * 3 + 2];
-        img->pixels[i * 4 + 3] = 255;
+    auto* img = static_cast<mirage_image*>(std::malloc(sizeof(mirage_image)));
+    if (!img) {
+        release_outputs(outs, num_out);
+        set_last_error("Could not allocate image descriptor");
+        return nullptr;
     }
-    free(out.data);
-    for (int i = 1; i < num_out; i++) {
-        if (outs[i].data) free(outs[i].data);
-    }
-    free(outs);
+    img->width = outs[0].width;
+    img->height = outs[0].height;
+    img->channels = outs[0].channel;
+    img->pixels = outs[0].data;
+    outs[0].data = nullptr;
+    release_outputs(outs, num_out);
     return img;
 }

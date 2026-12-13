@@ -24,7 +24,7 @@ typedef struct mirage_ctx mirage_ctx;
 
 // MARK: - Model paths
 
-/// Paths to the three model files Kiln needs to load. All UTF-8 nul-terminated
+/// Paths for an image or video bundle. All UTF-8 nul-terminated
 /// C strings. Pass NULL for fields that don't apply (e.g. some models bundle
 /// the text encoder; in that case leave `llm_path` NULL).
 typedef struct {
@@ -64,8 +64,8 @@ typedef struct {
 typedef struct {
     int32_t  width;
     int32_t  height;
-    int32_t  channels;                  ///< Always 4 (RGBA).
-    uint8_t* pixels;                    ///< Owned by Kiln; freed by `mirage_free_image`.
+    int32_t  channels;                  ///< 3 (RGB) or 4 (RGBA).
+    uint8_t* pixels;                    ///< Owned by Mirage; freed by `mirage_free_image`.
 } mirage_image;
 
 // MARK: - Video generation
@@ -103,6 +103,17 @@ typedef struct {
     uint8_t* pixels;                    ///< Owned by Mirage; freed by `mirage_free_video`.
 } mirage_video;
 
+/// Per-frame ownership avoids allocating a second packed copy. A caller
+/// may adopt an individual malloc allocation by setting its pixels to NULL
+/// and freeing it when finished. Release the rest with mirage_free_frames.
+typedef struct {
+    int32_t count;
+    mirage_image* frames;
+} mirage_frame_set;
+
+mirage_frame_set* mirage_generate_frames(mirage_ctx* ctx, const mirage_video_params* params);
+void mirage_free_frames(mirage_frame_set* frames);
+
 /// True if the loaded model can run `mirage_generate_video` (Wan / SVD
 /// family). Image-only models return false.
 bool mirage_supports_video(mirage_ctx* ctx);
@@ -121,8 +132,16 @@ void mirage_free_video(mirage_video* video);
 /// failure (and writes a human-readable reason to `mirage_last_error`).
 mirage_ctx* mirage_ctx_create(const mirage_model_paths* paths);
 
+/// Optional Metal VAE placement. Use only with adequate GPU headroom. The
+/// original entry point retains the CPU decoder for existing clients.
+mirage_ctx* mirage_ctx_create_with_decoder(const mirage_model_paths* paths, bool metal_decoder);
+
 /// Tear down an engine context and release its weights.
 void mirage_ctx_free(mirage_ctx* ctx);
+
+/// Thread-safe stop request for a running sampler. Caller owns the context
+/// until this returns. Image and video sampling observe it between steps.
+void mirage_ctx_cancel(mirage_ctx* ctx);
 
 // MARK: - Generation
 
@@ -203,13 +222,22 @@ bool mirage_tts_synthesize(mirage_tts* tts,
                            mirage_tts_chunk_cb on_chunk,
                            void* user_data);
 
+/// Same streaming contract with an optional per-request stop signal.
+/// The worker polls should_cancel(user_data) before each decode step.
+typedef bool (*mirage_tts_cancel_cb)(void* user_data);
+bool mirage_tts_synthesize_with_cancel(mirage_tts* tts,
+                                       const mirage_tts_params* params,
+                                       mirage_tts_chunk_cb on_chunk,
+                                       mirage_tts_cancel_cb should_cancel,
+                                       void* user_data);
+
 /// Human-readable description of the last speech failure on this thread.
 const char* mirage_tts_last_error(void);
 
 // MARK: - Diagnostics
 
 /// Human-readable description of the last failure on this thread. Empty
-/// string if no error has been recorded. Lifetime: until the next Kiln call
+/// string if no error has been recorded. Lifetime: until the next Mirage call
 /// on this thread.
 const char* mirage_last_error(void);
 

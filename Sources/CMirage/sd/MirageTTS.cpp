@@ -8,10 +8,13 @@
 //
 
 #include "MirageC.h"
+#include <TargetConditionals.h>
 
 #include "qwen.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -25,7 +28,11 @@ namespace {
 thread_local std::string g_tts_error;
 
 void tts_log_cb(enum qt_log_level level, const char* msg, void* /*data*/) {
-    if (!msg || level < QT_LOG_INFO) return;
+    static const bool trace = [] {
+        const char* value = std::getenv("MIRAGE_DEBUG_LOG");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!trace || !msg || level < QT_LOG_INFO) return;
     const char* tag = level == QT_LOG_ERROR ? "ERR " : level == QT_LOG_WARN ? "WARN" : "info";
     fprintf(stderr, "[mirage tts %s] %s\n", tag, msg);
 }
@@ -47,12 +54,18 @@ extern "C" mirage_tts* mirage_tts_create(const char* talker_path, const char* co
         g_tts_error = "mirage_tts_create: talker_path and codec_path are required";
         return nullptr;
     }
-    qt_log_set(tts_log_cb, nullptr);
+    static std::once_flag logging;
+    std::call_once(logging, [] { qt_log_set(tts_log_cb, nullptr); });
 
     qt_init_params p;
     qt_init_default_params(&p);
     p.talker_path = talker_path;
     p.codec_path = codec_path;
+#if TARGET_OS_SIMULATOR
+    // MTLSimDriver traps in xpc_shmem_create while staging GGUF tensors.
+    // Select CPU explicitly before backend initialization on Simulator only.
+    p.device = "CPU";
+#endif
     // Short codec chunks bound the decode's peak memory on iPhone; the
     // streaming path frames its own chunks and ignores this.
     p.codec_chunk_sec = 6.0f;
@@ -98,6 +111,14 @@ extern "C" bool mirage_tts_synthesize(mirage_tts* tts,
                                       const mirage_tts_params* params,
                                       mirage_tts_chunk_cb on_chunk,
                                       void* user_data) {
+    return mirage_tts_synthesize_with_cancel(tts, params, on_chunk, nullptr, user_data);
+}
+
+extern "C" bool mirage_tts_synthesize_with_cancel(mirage_tts* tts,
+                                                  const mirage_tts_params* params,
+                                                  mirage_tts_chunk_cb on_chunk,
+                                                  mirage_tts_cancel_cb should_cancel,
+                                                  void* user_data) {
     if (!tts || !tts->q || !params || !params->text || !params->text[0] || !on_chunk) {
         g_tts_error = "mirage_tts_synthesize: engine, text and on_chunk are required";
         return false;
@@ -112,6 +133,8 @@ extern "C" bool mirage_tts_synthesize(mirage_tts* tts,
     p.seed = params->seed;
 
     chunk_relay relay{on_chunk, user_data};
+    p.cancel = should_cancel;
+    p.cancel_user_data = user_data;
     p.on_chunk = relay_chunk;
     p.on_chunk_user_data = &relay;
 

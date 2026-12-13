@@ -8,7 +8,11 @@
 #
 # Keep in sync with MirageC.h.
 _mirage_ctx_create
+_mirage_ctx_create_with_decoder
 _mirage_ctx_free
+_mirage_ctx_cancel
+_mirage_generate_frames
+_mirage_free_frames
 _mirage_generate
 _mirage_free_image
 _mirage_last_error
@@ -28,4 +32,5 @@ _mirage_tts_language_count
 _mirage_tts_language_name
 _mirage_tts_sample_rate
 _mirage_tts_synthesize
+_mirage_tts_synthesize_with_cancel
 _mirage_tts_last_error

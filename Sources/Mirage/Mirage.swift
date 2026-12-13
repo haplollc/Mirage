@@ -17,8 +17,8 @@ import CMirage
 
 // MARK: - Top-level namespace
 
-/// Kiln-Image: a multi-model, on-device diffusion image generator for
-/// iOS / macOS / visionOS. Backed by `stable-diffusion.cpp` + ggml-metal.
+/// Mirage: a multi-model, on-device diffusion image generator for
+/// iOS and macOS. Backed by `stable-diffusion.cpp` + ggml-metal.
 public enum Mirage {
 
     /// The engine version reported by the embedded native library.
@@ -33,8 +33,8 @@ public enum Mirage {
     /// hop to your UI actor before touching view state. Pass `nil` to clear.
     public static func setProgressCallback(_ cb: (@Sendable (_ step: Int, _ total: Int, _ elapsed: TimeInterval) -> Void)?) {
         progressLock.lock()
+        defer { progressLock.unlock() }
         progressClosure = cb
-        progressLock.unlock()
 
         if cb != nil {
             mirage_set_progress_callback({ step, total, time, _ in
@@ -57,8 +57,8 @@ private let progressLock = NSLock()
 
 // MARK: - Model
 
-/// File-system locations for the three model files Kiln-Image needs to
-/// load. Some pipelines only use two of these — pass nil for the rest.
+/// File locations for one image or video bundle. Supply only the
+/// components used by this architecture.
 ///
 /// Reference: see [stable-diffusion.cpp docs/z_image.md](https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/z_image.md)
 /// for which files go where for each supported model family.
@@ -109,7 +109,7 @@ public struct GenerationRequest: Sendable {
     /// Output height in pixels. Must be a multiple of 8.
     public var height: Int = 1024
     /// Sampling steps. Turbo models: 8-9. Full models: 20-50.
-    public var steps: Int = 9
+    public var steps: Int = 8
     /// Classifier-free guidance scale. Turbo models distill CFG into the
     /// weights and use 1.0; full SDXL etc. use 5-9.
     public var cfgScale: Float = 1.0
@@ -127,7 +127,7 @@ public struct GenerationRequest: Sendable {
         negativePrompt: String? = nil,
         width: Int = 1024,
         height: Int = 1024,
-        steps: Int = 9,
+        steps: Int = 8,
         cfgScale: Float = 1.0,
         seed: Int64? = nil,
         customSigmas: [Float]? = nil,
@@ -159,8 +159,7 @@ public struct VideoGenerationRequest: Sendable {
     public var width: Int = 480
     /// Frame height in pixels. Multiple of 16.
     public var height: Int = 320
-    /// Frame count. Wan requires `4n + 1` (13, 17, 21, …, 33); illegal
-    /// counts are rounded down to the nearest legal one by the engine.
+    /// Frame count. Wan requires `4n + 1` (13, 17, 21, …, 33).
     public var frames: Int = 13
     /// Sampling steps. Wan 2.2 5B: 15-25.
     public var steps: Int = 20
@@ -242,11 +241,11 @@ public enum MirageError: Error, CustomStringConvertible, Sendable {
 
     public var description: String {
         switch self {
-        case .modelLoadFailed(let s):     return "Kiln-Image: model load failed — \(s)"
-        case .generationFailed(let s):    return "Kiln-Image: generation failed — \(s)"
-        case .invalidNativeImage(let s):  return "Kiln-Image: native image invalid — \(s)"
-        case .cgImageCreationFailed:      return "Kiln-Image: failed to build CGImage from pixel buffer"
-        case .videoUnsupported:           return "Kiln-Image: loaded model does not support video generation"
+        case .modelLoadFailed(let s):     return "Mirage: model load failed — \(s)"
+        case .generationFailed(let s):    return "Mirage: generation failed — \(s)"
+        case .invalidNativeImage(let s):  return "Mirage: native image invalid — \(s)"
+        case .cgImageCreationFailed:      return "Mirage: failed to build CGImage from pixel buffer"
+        case .videoUnsupported:           return "Mirage: loaded model does not support video generation"
         }
     }
 }
@@ -266,7 +265,10 @@ public actor Engine {
 
     /// Load a model into a new engine context. Throws if the native side
     /// fails to load the weights (bad path, incompatible quantization, …).
-    public init(models: ModelFiles) throws {
+    /// Enable Metal decoding only if the host has checked its working set.
+    /// The text encoder stays on CPU. Choose the policy once per context.
+    public init(models: ModelFiles, decodeOnMetal: Bool = false) throws {
+        try Task.checkCancellation()
         // Convert URLs → C strings. Hold onto the Swift String copies until
         // after the call so the C strings remain valid.
         let diffusion = models.diffusionModel.path
@@ -296,7 +298,7 @@ public actor Engine {
                                     tokenizer_path: tokPtr
                                 )
                                 return withUnsafePointer(to: &paths) { pp -> OpaquePointer? in
-                                    mirage_ctx_create(pp)
+                                    mirage_ctx_create_with_decoder(pp, decodeOnMetal)
                                 }
                             }
                         }
@@ -305,6 +307,10 @@ public actor Engine {
             }
         }
 
+        if Task.isCancelled {
+            if let result { mirage_ctx_free(result) }
+            throw CancellationError()
+        }
         guard let ctx = result else {
             throw MirageError.modelLoadFailed(Self.lastNativeError())
         }
@@ -315,10 +321,18 @@ public actor Engine {
         mirage_ctx_free(ctx)
     }
 
-    /// Generate one image. The returned `CGImage` is detached from the
-    /// native buffer — Kiln frees the C-side buffer before this call
-    /// returns.
+    /// The returned image owns the decoded pixels independently of this engine.
     public func generate(_ request: GenerationRequest) async throws -> CGImage {
+        try request.validate()
+        let signal = SamplingCancellation()
+        return try await withTaskCancellationHandler {
+            try signal.perform(on: ctx) { try generateImage(request) }
+        } onCancel: {
+            signal.cancel()
+        }
+    }
+
+    private func generateImage(_ request: GenerationRequest) throws -> CGImage {
         let promptHolder = request.prompt
         let negHolder = request.negativePrompt ?? ""
 
@@ -346,19 +360,14 @@ public actor Engine {
             }
         }
 
-        guard let imgPtr = imgPtr else {
+        guard let imgPtr else {
+            try Task.checkCancellation()
             throw MirageError.generationFailed(Self.lastNativeError())
         }
         defer { mirage_free_image(imgPtr) }
 
-        let img = imgPtr.pointee
-        guard img.width > 0, img.height > 0, img.channels == 4 || img.channels == 3 else {
-            throw MirageError.invalidNativeImage(
-                "got width=\(img.width) height=\(img.height) channels=\(img.channels)"
-            )
-        }
-
-        guard let cg = Self.makeCGImage(from: img) else {
+        try Task.checkCancellation()
+        guard let cg = Self.makeCGImage(taking: &imgPtr.pointee) else {
             throw MirageError.cgImageCreationFailed
         }
         return cg
@@ -369,10 +378,18 @@ public actor Engine {
         mirage_supports_video(ctx)
     }
 
-    /// Generate one video clip. Frames are detached from the native buffer —
-    /// the C-side allocation is freed before this returns. Progress callbacks
-    /// (see `Mirage.setProgressCallback`) fire once per denoising step.
+    /// Each frame owns its native allocation and can be released independently.
     public func generateVideo(_ request: VideoGenerationRequest) async throws -> GeneratedVideo {
+        try request.validate()
+        let signal = SamplingCancellation()
+        return try await withTaskCancellationHandler {
+            try signal.perform(on: ctx) { try generateFrames(request) }
+        } onCancel: {
+            signal.cancel()
+        }
+    }
+
+    private func generateFrames(_ request: VideoGenerationRequest) throws -> GeneratedVideo {
         guard mirage_supports_video(ctx) else {
             throw MirageError.videoUnsupported
         }
@@ -385,16 +402,17 @@ public actor Engine {
         var initW: Int32 = 0
         var initH: Int32 = 0
         if let cg = request.initImage {
-            if let rgb = Self.makeRGB8(from: cg) {
-                initPixels = rgb
-                initW = Int32(cg.width)
-                initH = Int32(cg.height)
-            }
+            guard let rgb = Self.makeRGB8(from: cg) else { throw MirageError.cgImageCreationFailed }
+            initPixels = rgb
+            initW = Int32(cg.width)
+            initH = Int32(cg.height)
         }
 
-        let videoPtr: UnsafeMutablePointer<mirage_video>? = promptHolder.withCString { pPtr in
-            negHolder.withCString { nPtr -> UnsafeMutablePointer<mirage_video>? in
-                func run(_ ip: UnsafePointer<UInt8>?) -> UnsafeMutablePointer<mirage_video>? {
+        try Task.checkCancellation()
+        let context = self.ctx
+        let videoPtr: UnsafeMutablePointer<mirage_frame_set>? = promptHolder.withCString { pPtr in
+            negHolder.withCString { nPtr -> UnsafeMutablePointer<mirage_frame_set>? in
+                func run(_ ip: UnsafePointer<UInt8>?) -> UnsafeMutablePointer<mirage_frame_set>? {
                     var params = mirage_video_params(
                         prompt: pPtr,
                         negative_prompt: request.negativePrompt == nil ? nil : nPtr,
@@ -412,7 +430,7 @@ public actor Engine {
                         vae_tile_size: Int32(request.vaeTileSize)
                     )
                     return withUnsafePointer(to: &params) { pp in
-                        mirage_generate_video(self.ctx, pp)
+                        mirage_generate_frames(context, pp)
                     }
                 }
                 if let initPixels {
@@ -422,33 +440,26 @@ public actor Engine {
             }
         }
 
-        guard let videoPtr = videoPtr else {
+        guard let videoPtr else {
+            try Task.checkCancellation()
             throw MirageError.generationFailed(Self.lastNativeError())
         }
-        defer { mirage_free_video(videoPtr) }
-
+        defer { mirage_free_frames(videoPtr) }
+        try Task.checkCancellation()
         let v = videoPtr.pointee
-        guard v.width > 0, v.height > 0, v.frame_count > 0,
-              v.channels == 3 || v.channels == 4 else {
-            throw MirageError.invalidNativeImage(
-                "got width=\(v.width) height=\(v.height) channels=\(v.channels) frames=\(v.frame_count)"
-            )
+        guard (1...257).contains(v.count), let items = v.frames else {
+            throw MirageError.invalidNativeImage("Missing video frames.")
         }
-
-        let frameBytes = Int(v.width) * Int(v.height) * Int(v.channels)
         var frames: [CGImage] = []
-        frames.reserveCapacity(Int(v.frame_count))
-        for i in 0..<Int(v.frame_count) {
-            let frame = mirage_image(
-                width: v.width, height: v.height, channels: v.channels,
-                pixels: v.pixels.advanced(by: frameBytes * i)
-            )
-            guard let cg = Self.makeCGImage(from: frame) else {
+        frames.reserveCapacity(Int(v.count))
+        for i in 0..<Int(v.count) {
+            try Task.checkCancellation()
+            guard let cg = Self.makeCGImage(taking: &items[i]) else {
                 throw MirageError.cgImageCreationFailed
             }
             frames.append(cg)
         }
-        return GeneratedVideo(width: Int(v.width), height: Int(v.height), frames: frames)
+        return GeneratedVideo(width: frames[0].width, height: frames[0].height, frames: frames)
     }
 
     // MARK: Private
@@ -484,18 +495,18 @@ public actor Engine {
         return rgb
     }
 
-    private static func makeCGImage(from img: mirage_image) -> CGImage? {
-        let w = Int(img.width)
-        let h = Int(img.height)
-        let c = Int(img.channels)
+    /// The provider releases malloc storage. On failure the descriptor retains
+    /// any unclaimed pointer so its normal C destructor can still free it.
+    static func makeCGImage(taking img: inout mirage_image) -> CGImage? {
+        let w = Int(img.width), h = Int(img.height), c = Int(img.channels)
+        guard (1...16384).contains(w), (1...16384).contains(h), c == 3 || c == 4,
+              let pixels = img.pixels else { return nil }
         let bytesPerRow = w * c
-        let total = bytesPerRow * h
-
-        // Copy out of the native buffer; the caller frees it via `defer`
-        // above. The pixel data needs to outlive this scope, so make our
-        // own CFData backing the CGImage.
-        guard let data = CFDataCreate(nil, img.pixels, total) else { return nil }
-        guard let provider = CGDataProvider(data: data) else { return nil }
+        guard let provider = CGDataProvider(dataInfo: nil, data: pixels, size: bytesPerRow * h,
+                                           releaseData: { _, base, _ in
+            free(UnsafeMutableRawPointer(mutating: base))
+        }) else { return nil }
+        img.pixels = nil
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo: CGBitmapInfo = c == 4
@@ -524,7 +535,7 @@ public extension CGImage {
     /// Encode to PNG `Data`. Convenience for callers that just want bytes
     /// to write to disk.
     func pngData() -> Data? {
-        let cf = CFDataCreateMutable(nil, 0)!
+        guard let cf = CFDataCreateMutable(nil, 0) else { return nil }
         guard let dest = CGImageDestinationCreateWithData(cf, "public.png" as CFString, 1, nil) else {
             return nil
         }
@@ -554,6 +565,7 @@ public final class Upscaler {
     /// - Parameter tileSize: caps peak memory during the conv pass;
     ///   0 uses the library default. Use ~128-256 on iPhone.
     public init(modelURL: URL, tileSize: Int = 0) throws {
+        guard (0...4096).contains(tileSize) else { throw MirageError.modelLoadFailed("Invalid tile size.") }
         let up: OpaquePointer? = modelURL.path.withCString { cPath in
             mirage_upscaler_create(cPath, Int32(tileSize))
         }
@@ -569,10 +581,14 @@ public final class Upscaler {
 
     /// Upscales one frame by `factor`. The ESRGAN always renders at its
     /// native factor (4x for RealESRGAN_x4plus); smaller requested factors
-    /// are produced by Lanczos-downscaling that output — supersampling,
+    /// are produced by downscaling that output — supersampling,
     /// which reads cleaner than a native low-factor model would.
     public func upscale(_ image: CGImage, factor: Int = 2) throws -> CGImage {
+        try Task.checkCancellation()
         let w = image.width, h = image.height
+        guard (1...4096).contains(w), (1...4096).contains(h), (1...nativeFactor).contains(factor) else {
+            throw MirageError.generationFailed("Unsupported input size or scale factor.")
+        }
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
         let drawn: Bool = rgba.withUnsafeMutableBytes { buf in
             guard let ctx = CGContext(
@@ -593,7 +609,8 @@ public final class Upscaler {
         }
         defer { mirage_free_image(out) }
 
-        guard let cg = Self.cgImage(from: out.pointee) else {
+        try Task.checkCancellation()
+        guard let cg = Engine.makeCGImage(taking: &out.pointee) else {
             throw MirageError.cgImageCreationFailed
         }
         // Downscale native-factor output to the requested size when needed.
@@ -626,24 +643,31 @@ public final class Upscaler {
         return s.isEmpty ? "(no error message)" : s
     }
 
-    private static func cgImage(from img: mirage_image) -> CGImage? {
-        let w = Int(img.width), h = Int(img.height), c = Int(img.channels)
-        let bytes = w * h * c
-        guard let pixels = img.pixels else { return nil }
-        let data = Data(bytes: pixels, count: bytes)
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        return CGImage(
-            width: w, height: h,
-            bitsPerComponent: 8, bitsPerPixel: 8 * c, bytesPerRow: w * c,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-            provider: provider, decode: nil,
-            shouldInterpolate: false, intent: .defaultIntent
-        )
-    }
 }
 
 // MARK: - Speech synthesis
+
+/// The qwentts worker is not a Swift task. Keep a request-local flag so
+/// cancellation can reach it before the first chunk or between chunks.
+final class SpeechRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private let onChunk: @Sendable ([Float]) -> Bool
+
+    init(_ onChunk: @escaping @Sendable ([Float]) -> Bool) { self.onChunk = onChunk }
+    var isStopped: Bool { lock.withLock { stopped } }
+    func stop() { lock.withLock { stopped = true } }
+
+    func deliver(_ samples: UnsafePointer<Float>, count: Int) -> Bool {
+        guard !isStopped else { return false }
+        // The consumer may request cancellation from inside the callback.
+        guard onChunk(Array(UnsafeBufferPointer(start: samples, count: count))) else {
+            stop()
+            return false
+        }
+        return !isStopped
+    }
+}
 
 /// Qwen3-TTS (qwentts.cpp) on Mirage's ggml: text in, 24 kHz mono float PCM
 /// out, streamed chunk by chunk so playback can start after the first
@@ -697,13 +721,22 @@ public actor SpeechEngine {
         instruct: String? = nil,
         seed: Int64? = nil,
         onChunk: @escaping @Sendable ([Float]) -> Bool
-    ) throws {
-        final class Relay {
-            let onChunk: @Sendable ([Float]) -> Bool
-            init(_ onChunk: @escaping @Sendable ([Float]) -> Bool) { self.onChunk = onChunk }
+    ) async throws {
+        let relay = SpeechRelay(onChunk)
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            try stream(text, speaker: speaker, language: language, instruct: instruct, seed: seed, relay: relay)
+        } onCancel: {
+            relay.stop()
         }
-        let relay = Unmanaged.passRetained(Relay(onChunk))
-        defer { relay.release() }
+    }
+
+    private func stream(_ text: String, speaker: String?, language: String?, instruct: String?,
+                        seed: Int64?, relay: SpeechRelay) throws {
+        // The native call joins its worker before returning. Hold a strong
+        // reference until the final callback has completed.
+        let token = Unmanaged.passRetained(relay)
+        defer { token.release() }
 
         func withOptionalCString<T>(_ s: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {
             if let s { return s.withCString { body($0) } }
@@ -721,15 +754,19 @@ public actor SpeechEngine {
                             instruct: instructPtr,
                             seed: seed ?? -1
                         )
-                        return mirage_tts_synthesize(handle, &params, { samples, count, user in
-                            guard let samples, let user, count > 0 else { return true }
-                            let relay = Unmanaged<Relay>.fromOpaque(user).takeUnretainedValue()
-                            return relay.onChunk(Array(UnsafeBufferPointer(start: samples, count: Int(count))))
-                        }, relay.toOpaque())
+                        return mirage_tts_synthesize_with_cancel(handle, &params, { samples, count, user in
+                            guard let samples, let user, count > 0 else { return false }
+                            return Unmanaged<SpeechRelay>.fromOpaque(user).takeUnretainedValue()
+                                .deliver(samples, count: Int(count))
+                        }, { user in
+                            guard let user else { return true }
+                            return Unmanaged<SpeechRelay>.fromOpaque(user).takeUnretainedValue().isStopped
+                        }, token.toOpaque())
                     }
                 }
             }
         }
+        try Task.checkCancellation()
         if !ok {
             throw MirageError.generationFailed(String(cString: mirage_tts_last_error()))
         }

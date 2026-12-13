@@ -3,15 +3,8 @@ import PackageDescription
 
 // MARK: - Mirage SPM package
 //
-// The native engine (sd.cpp + ggml + Metal backend + our C wrapper) ships
-// as a prebuilt XCFramework (`Frameworks/sdcpp.xcframework`) so SPM
-// consumers don't need cmake / ninja / iOS SDK tooling installed.
-//
-// The XCFramework is produced by `Scripts/build-xcframework.sh`. Run it
-// after a fresh checkout, then `swift build` / `swift test` work normally.
-// The XCFramework is also shipped as an asset on each tagged GitHub
-// release for SPM consumers that fetch this package by URL.
-
+// Build or download a matching XCFramework before resolving this local
+// package. Scripts/fetch-xcframework.sh handles both paths.
 let package = Package(
     name: "Mirage",
     platforms: [
@@ -45,7 +38,7 @@ let package = Package(
         // gated on env var MIRAGE_TEST_MODELS_DIR — keep CI fast by default.
         .testTarget(
             name: "MirageTests",
-            dependencies: ["Mirage"],
+            dependencies: ["Mirage", "sdcpp"],
             path: "Tests/MirageTests"
         ),
     ],

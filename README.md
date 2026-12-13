@@ -1,5 +1,5 @@
 # Mirage
-A one-stop on-device diffusion image-generation engine for iOS, macOS and visionOS that runs anything stable-diffusion.cpp can load, with no Core ML conversion required.
+Swift actors for on-device images, video and speech on iOS and Apple silicon Macs, backed by stable-diffusion.cpp, qwentts.cpp and Metal.
 
 <table>
 <tr>
@@ -16,7 +16,7 @@ A one-stop on-device diffusion image-generation engine for iOS, macOS and vision
 
 <p align="center">
 [![Swift](https://img.shields.io/badge/Swift-5.9+-orange.svg)](https://swift.org)
-[![Platforms](https://img.shields.io/badge/platforms-iOS%2017+%20|%20macOS%2014+%20|%20visionOS-blue.svg)](https://swift.org)
+[![Platforms](https://img.shields.io/badge/platforms-iOS%2017+%20|%20macOS%2014+-blue.svg)](https://swift.org)
 [![SPM](https://img.shields.io/badge/SPM-compatible-brightgreen.svg)](https://swift.org/package-manager/)
   [![GitHub stars](https://img.shields.io/github/stars/haplollc/Mirage?style=flat)](https://github.com/haplollc/Mirage/stargazers)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -28,170 +28,53 @@ A one-stop on-device diffusion image-generation engine for iOS, macOS and vision
   <sub>If Mirage is useful to you, a coffee keeps it going.</sub>
 </p>
 
-**Install**
+[Install](#install) · [Generate an image](#quick-start) · [Profile a model](#reproduce-a-profile) · [Tests](#tests)
 
-```swift
-dependencies: [
-    .package(url: "https://github.com/haplollc/Mirage.git", from: "0.1.0"),
-]
-```
-
-**Try it**
-
-```swift
-import Mirage
-
-let engine = try Engine(models: ModelFiles(
-    diffusionModel: zImageTurboGGUF,
-    vae: fluxVAE,
-    textEncoder: qwen3GGUF
-))
-let image = try await engine.generate(.init(prompt: "..."))
-```
-
-If this is useful, a star helps others find it.
-
----
-
-## Why Mirage?
-
-Apple's `ml-stable-diffusion` is great for the **specific** Stable Diffusion checkpoints Apple converted to Core ML - and stops there. Every new diffusion model (Flux, Z-Image, Qwen-Image, ERNIE-Image, Chroma, …) requires its own custom Core ML conversion that takes Apple weeks to publish, if it happens at all.
-
-Mirage takes a different approach: **embed [`stable-diffusion.cpp`](https://github.com/leejet/stable-diffusion.cpp) + `ggml-metal`** into a clean Swift package. Anything sd.cpp can load, Mirage can run. No Core ML conversion required.
-
-```swift
-import Mirage
-
-let engine = try Engine(models: ModelFiles(
-    diffusionModel: zImageTurboGGUF,
-    vae: fluxVAE,
-    textEncoder: qwen3GGUF
-))
-let image = try await engine.generate(.init(prompt: "..."))
-```
-
-That's the whole public surface.
-
----
+Mirage can use GGUF diffusion models on Apple silicon without converting each one to Core ML. The package also exposes streaming text-to-speech with Qwen3-TTS. Load the models you need and release them when idle. The host app manages downloads, memory budgets, output review and any audio session.
 
 ## Supported model families
 
-Every model below works through the same `Engine` - only the file inputs change.
+The shipped framework includes arm64 slices for iOS 17, the iOS simulator and macOS 14. Support in upstream sd.cpp does not guarantee a complete mobile bundle. Model families use different encoders and schedules. Test the exact weights, memory budget and device before exposing a model.
 
-| Family | Architecture | Example | Status |
-|---|---|---|---|
-| **Stable Diffusion 1.x / 2.x** | UNet (latent diffusion) | `sd-v1-5.gguf` | ✅ |
-| **SDXL / SDXL-Turbo** | UNet (latent diffusion, 2-stage) | `sd-xl-base-1.0.gguf` | ✅ |
-| **SD3 / SD3.5** | MMDiT | `sd3.5-medium.gguf` | ✅ |
-| **FLUX.1 schnell / dev** | DiT (rectified flow) | `flux1-schnell-Q4_K.gguf` | ✅ |
-| **[Chroma1-HD](https://huggingface.co/lodestones/Chroma1-HD)** | FLUX-derived (8B params) | `chroma1-hd.gguf` | ✅ |
-| **Qwen-Image** | DiT (1.1B) | `qwen-image-2512.gguf` | ✅ |
-| **[ERNIE-Image-Turbo](https://huggingface.co/unsloth/ERNIE-Image-Turbo-GGUF)** | DiT (Turbo-distilled) | `ernie-image-turbo.gguf` | ✅ |
-| **[Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)** | S3-DiT (6B, Turbo, 8 steps) | `z-image-turbo-Q3_K_M.gguf` | ✅ |
+| Bundle | Inputs | Sampling |
+|---|---|---|
+| [Z-Image Turbo](https://huggingface.co/jc-builds/Z-Image-Turbo-iOS) | Qwen3 in `textEncoder`, Flux VAE, optional `taef1` | Euler, 8 steps, CFG 1 |
+| [ERNIE Image Turbo](https://huggingface.co/jc-builds/ERNIE-Image-Turbo-iOS) | Ministral in `textEncoder`, ERNIE's own VAE | Euler, 8 steps, CFG 1 |
+| [Chroma1-HD](https://huggingface.co/jc-builds/Chroma1-HD-iOS) | T5-XXL in `t5Encoder`, Flux VAE | Start with 28 steps and CFG 4 on Mac |
 
-Mirrored, mobile-friendly bundles ship on Hugging Face - each repo includes the diffusion weights, the right text encoder, the right VAE, and a `README.md` with copy-pastable `Engine(...)` snippets:
-
-- 🐶 [`jc-builds/Z-Image-Turbo-iOS`](https://huggingface.co/jc-builds/Z-Image-Turbo-iOS) - 6 B params, 9-step turbo, **6.5 GB**
-- 📜 [`jc-builds/ERNIE-Image-Turbo-iOS`](https://huggingface.co/jc-builds/ERNIE-Image-Turbo-iOS) - 8 B params, best-in-class text rendering, **5.9 GB**
-- 🎨 [`jc-builds/Chroma1-HD-iOS`](https://huggingface.co/jc-builds/Chroma1-HD-iOS) - 8.9 B FLUX-derived, T5-XXL, **14.5 GB** (iPhone 17 Pro / Mac only)
-
----
+Review every component's terms separately. Individual bundle cards identify non-commercial terms for some FLUX VAEs. Weights are downloaded separately.
 
 ## Install
 
-Add to your `Package.swift`:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/haplollc/Mirage.git", from: "0.1.0"),
-],
-targets: [
-    .target(name: "MyApp", dependencies: ["Mirage"]),
-]
-```
-
-Or in Xcode: **File ▸ Add Package Dependencies…** → `https://github.com/haplollc/Mirage`
-
-The package consumes a prebuilt `sdcpp.xcframework` (Apple Silicon + iOS device + iOS simulator) as a SPM binary target - **no cmake / ninja / clang++ wrangling required on consumer machines**. The framework itself is not in git: fresh checkouts grab it from the latest `sdcpp-*` GitHub release with one command:
-
-```bash
-./Scripts/fetch-xcframework.sh   # requires the gh CLI, ~30 s
-```
-
----
+Clone as a local Swift package with recursive submodules. Run `./Scripts/fetch-xcframework.sh` before adding `.package(path: "Packages/Mirage")` to your project. The helper accepts a matching release with a GitHub asset digest, matching headers and the full native ABI. If there is no such release it builds the pinned source with Xcode, CMake and Ninja. The framework is ignored by Git.
 
 ## Quick start
 
 ```swift
-import SwiftUI
 import Mirage
+import Foundation
+import CoreGraphics
 
-struct ImageGenScreen: View {
-    @State private var prompt = "a cute corgi astronaut on Mars, photorealistic"
-    @State private var output: CGImage?
-    @State private var status = "Tap to generate."
-
-    let engine: Engine
-
-    init() throws {
-        // 1. Download a model bundle from huggingface.co/jc-builds/Z-Image-Turbo-iOS once
-        //    (use Hugging Face's download helpers, or Haplo's model manager).
-        let models = ModelFiles(
-            diffusionModel: try modelURL("z-image-turbo-Q3_K_M.gguf"),
-            vae: try modelURL("ae.safetensors"),
-            textEncoder: try modelURL("Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
-        )
-        // 2. Create the engine ONCE - loading weights is multi-GB I/O + GPU upload.
-        self.engine = try Engine(models: models)
-    }
-
-    var body: some View {
-        VStack {
-            if let cg = output {
-                Image(decorative: cg, scale: 1).resizable().scaledToFit()
-            } else {
-                Text(status).foregroundStyle(.secondary)
-            }
-            TextField("Prompt", text: $prompt).textFieldStyle(.roundedBorder)
-            Button("Generate") {
-                Task {
-                    status = "Generating…"
-                    do {
-                        // Optional: live per-step progress for the UI. The
-                        // callback fires on the sampler thread.
-                        Mirage.setProgressCallback { step, total, _ in
-                            Task { @MainActor in
-                                status = "Step \(step) of \(total)"
-                            }
-                        }
-                        output = try await engine.generate(.init(
-                            prompt: prompt,
-                            width: 1024, height: 1024,
-                            steps: 9, cfgScale: 1.0
-                        ))
-                        Mirage.setProgressCallback(nil)
-                    } catch {
-                        status = "\(error)"
-                    }
-                }
-            }
-        }
-        .padding()
-    }
+func generate(in directory: URL, prompt: String) async throws -> CGImage {
+    let models = ModelFiles(
+        diffusionModel: directory.appendingPathComponent("z-image-turbo-Q3_K_M.gguf"),
+        vae: directory.appendingPathComponent("ae.safetensors"),
+        textEncoder: directory.appendingPathComponent("Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
+        taeDecoder: directory.appendingPathComponent("taef1.safetensors")
+    )
+    let engine = try await Task.detached { try Engine(models: models) }.value
+    try Task.checkCancellation()
+    return try await engine.generate(.init(prompt: prompt, width: 512, height: 512, steps: 8))
 }
 ```
 
-A complete reference app lives in [`Examples/MirageExampleApp.swift`](Examples/MirageExampleApp.swift).
+Reuse a loaded engine across short consecutive requests. `Task.cancel()` signals image and video sampling and requests a stop before the next speech decode step. Wait for the operation to return before loading another multi-GB engine. The loader and individual compute kernels may finish their current work first. Native image and video pixel buffers are owned by the returned CGImages and survive engine release.
 
----
+See [the SwiftUI example](Examples/MirageExampleApp.swift). Use `MIRAGE_DEBUG_LOG=1` only with synthetic inputs in development. Native logs can include prompts and local paths.
 
 ## Running on iPhone
 
-Mirage works on physical iPhones (tested on iPhone 17 Pro with Z-Image-Turbo Q3_K_M). Getting there required a few specific build- and link-time choices documented below - if you're embedding Mirage in an app that also links **llama.cpp** (or any other ggml fork), read this section before debugging weird Metal crashes.
-
-### Required app-side setup
-
-**1. Entitlements.** Multi-GB models hit jetsam without these on:
+Physical devices have a process budget that can change at runtime. Validate on hardware with the same signing capabilities as the app. Large models may benefit from these entitlements on eligible devices.
 
 ```xml
 <key>com.apple.developer.kernel.increased-memory-limit</key>
@@ -200,9 +83,9 @@ Mirage works on physical iPhones (tested on iPhone 17 Pro with Z-Image-Turbo Q3_
 <true/>
 ```
 
-Without `increased-memory-limit` the per-app cap on a 12 GB iPhone is ~6 GB; with it, ~10 GB. Z-Image-Turbo at 6.5 GB will not load otherwise.
+### Metal compatibility
 
-**2. Disable ggml-metal's experimental tensor API at app launch.** This codepath is unstable on A19-class iPhones; set the env var in your `@main` `init()` so it lands before any ggml-metal probe fires:
+Set these compatibility flags before either ggml copy initializes. They avoid tensor and fused-kernel problems seen with some devices and mmap-backed weights.
 
 ```swift
 @main
@@ -215,149 +98,56 @@ struct MyApp: App {
 }
 ```
 
-`GGML_METAL_FUSION_DISABLE` works around a separate bug where the fused `rms_norm + mul` Metal kernel binds a NULL buffer at slot 2 for mmap-backed weights.
+### Memory preflight
 
-**3. Gate by available memory before loading.** `os_proc_available_memory()` returns the remaining bytes before jetsam; refuse the load if `diffusion_file_size + 1 GB > available`:
+Use [os_proc_available_memory](https://developer.apple.com/documentation/os/os_proc_available_memory) on iOS before acquiring weights and check again before a large decode. Account for activations and output size, especially when chaining video. Treat the result as an estimate.
 
-```swift
-let diffusionBytes = try FileManager.default.attributesOfItem(
-    atPath: diffusionURL.path
-)[.size] as? Int64 ?? 0
-let needed = diffusionBytes + 1_073_741_824 // 1 GB activations headroom
-let avail  = Int64(os_proc_available_memory())
-guard avail == 0 || needed <= avail else {
-    throw MyError.notEnoughMemory(neededMB: needed/1_048_576, availMB: avail/1_048_576)
-}
-```
+### Native symbols
 
-**4. Don't ship Chroma1-HD on any iPhone.** 14.5 GB of weights exceeds even the increased-memory-limit cap on any shipping iPhone. Filter it out of your picker. Z-Image-Turbo (6.5 GB) and ERNIE-Image-Turbo (5.9 GB) are the realistic iPhone targets.
+Keep the partial link with `ld -r -exported_symbols_list` in `Scripts/build-xcframework.sh`. It hides the private ggml symbols so the host app can link another ggml revision through llama.cpp. This avoids mixing kernels and buffer layouts across the two runtimes.
 
-### Symbol-collision gotcha (READ THIS if you also link llama.cpp)
+The speech and diffusion implementations also use different classes named `BPETokenizer`. Weak C++ symbols can merge before hiding. All speech translation units compile with the same private tokenizer name. The build checks the vendor definition lists before linking. Removing this isolation can crash `qt_free` when a voice is released, even after successful generation.
 
-`libmirage-sdcpp.a` partial-links sd.cpp + ggml + ggml-metal with `ld -r -exported_symbols_list` so only the public `mirage_*` C entry points are globally visible. Every other symbol - including `_ggml_metal_library_init`, `_ggml_backend_graph_compute`, all the kernel-encoder functions - is local to the archive.
+### Memory tuning
 
-This is intentional. The Mirage native engine is sd.cpp's vendored ggml-metal commit. Many apps that ship Mirage also vendor **llama.cpp**, which compiles its OWN copy of the same-named ggml-metal functions from a different commit. Without symbol hiding, Apple's ld picks the first definition it finds (usually llama's, depending on link order), and **every** sd.cpp call into ggml-metal at runtime routes into llama's older code - which has a different kernel set, a different metallib resource lookup, and a different binding ABI. The symptoms range from `"Function kernel_mul_mm_bf16_f32 was not found in the library"` (llama's metallib doesn't have bf16 mul_mm) to `EXC_BAD_ACCESS` deep in `ggml_metal_encoder_set_pipeline` (NULL pipeline lookup against a sibling's kernel cache).
-
-If you rebuild the XCFramework yourself, **do not** replace the `ld -r` step with `libtool -static` - `libtool -static` leaves every symbol exported and reintroduces the collision. The build script's sanity-check fails the build if the collision is detectable.
-
-### Memory tuning, in order of importance
-
-The XCFramework ships with these `sd_ctx_params` overrides (see `Sources/CMirage/sd/MirageC.cpp`). Each is the result of a real on-device failure mode, so don't flip them away from these values without testing.
-
-| Flag | Value | Why |
-|---|---|---|
-| `enable_mmap` | `true` | Cuts peak load memory from 2× weights to ~1× (lazily paged-in). Required or jetsam fires during load. |
-| `offload_params_to_cpu` | `true` | Keeps diffusion weights in CPU-side mmap pages; copies per-op to GPU. Sets the routing to *not* use `buffer_from_host_ptr` directly. Faster paths exist on paper but tip into OOM at sampling step 7-9 on a 12 GB device. |
-| `keep_clip_on_cpu` | `true` | The text encoder (Qwen3-4B / T5-XXL) is 2-3 GB on GPU; on CPU it's an N-second one-shot at the start of each generation, hidden under the longer sampling phase. |
-| `keep_vae_on_cpu` | `true` | VAE decode on CPU is slow (~30-60 s) but adds zero GPU residency. Flipping to GPU saves time but adds ~300 MB to peak - flag preserved as a future opt-in. |
-| `free_params_immediately` | `false` | sd.cpp's default is `true`, which releases the diffusion-model param tensors at the end of every `generate_image` call. The next generation against the same `sd_ctx` dereferences freed buffers and crashes. We keep params alive for the engine's lifetime - caller controls unload via `Engine` lifetime. |
-| `diffusion_flash_attn` | `true` | Reduces attention working memory. |
-| `diffusion_conv_direct` | `true` | Reduces conv working memory. |
+The simulator uses CPU for diffusion, speech and upscaling because large tensor uploads can trap in the simulator Metal driver. On Apple silicon Macs and physical iOS devices the default backend assigns the text encoder, VAE and ControlNet to CPU. Diffusion uses Metal. Model parameters are mmap-backed, with `all=cpu,te=disk` on iOS and `cpu` on Mac. Both flash attention and direct convolutions are enabled. `Engine(models:decodeOnMetal: true)` moves decoding onto the default Metal backend. Reserve enough room for the target canvas using [recommendedMaxWorkingSetSize](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize). For quick previews, supply `taeDecoder` to use the smaller decoder. It trades fine texture detail for speed.
 
 ### Embedded Metal library
 
 `GGML_METAL_EMBED_LIBRARY=ON` is forced in the build script so the `.metal` source is embedded as `.incbin` bytes inside `libmirage-sdcpp.a` and JIT-compiled on first use. The alternative (default) ships a precompiled `default.metallib` as a bundle resource and scans `Bundle.main` for it at runtime - which would either grab the wrong consumer's metallib (see symbol-collision above) or fail outright when the host app doesn't ship `default.metallib` at all.
 
-First engine load on iPhone adds ~8 s for the Metal source compile; subsequent loads in the same process are cached.
-
 ### Progress callback
 
-For UIs that need step-level feedback (essential on iPhone where a 9-step generation is 5-10 minutes):
+The native callback is process-wide. Serialize callers, hop to the main actor before updating UI, and filter out loading events.
 
 ```swift
 Mirage.setProgressCallback { step, total, elapsed in
-    // step is 1-indexed, total = configured steps, elapsed = sec since last tick.
-    // Fires on the sampler thread - hop to MainActor before touching UI.
-    Task { @MainActor in
-        progress = Double(step) / Double(total)
-    }
+    guard total == 8, (1...8).contains(step) else { return }
+    print("Step", step, "of", total, "seconds", elapsed)
 }
+defer { Mirage.setProgressCallback(nil) }
 ```
 
-The first callback also includes the warm-up + first-step shader-JIT time (~30-90 s on a fresh process). Subsequent ticks are honest per-step durations, so use steps ≥ 2 to compute a moving-average ETA.
+## Reproduce a profile
 
----
+With the Z-Image bundle installed, run the following on an Apple silicon Mac. Each invocation renders the same synthetic still life with seed 493 and writes a new PNG. Set `FULL_VAE=1` to omit the tiny decoder. Add `METAL_VAE=1` to move decoding to Metal.
 
-## Memory & device sizing
-
-Diffusion weights + text encoder + activations have to live in GPU memory at the same time. iPhone memory ceilings are real.
-
-| Device | RAM | What fits? |
-|---|---|---|
-| iPhone 17 Pro / Air | 12 GB | Any model in this README, up to ~7 GB weights total (Z-Image-Turbo Q8, Flux Q5, SD3.5 Medium) |
-| iPhone 16 Pro / iPad M-series | 8 GB | Z-Image-Turbo Q3_K (~6.5 GB total), SDXL-Turbo Q4 (~5 GB total) |
-| iPhone 15 Pro | 8 GB | Same as 16 Pro, slightly tighter |
-| iPhone 14 and older | 6 GB | SD1.5 / SDXL-Turbo at Q4 only. Larger models will OOM. |
-
-Engine ships with `keep_clip_on_cpu = true` by default - keeps the text encoder off the GPU which saves ~2-3 GB on iPhone.
-
-You should gate model availability by device:
-
-```swift
-let physicalRAM = ProcessInfo.processInfo.physicalMemory
-guard physicalRAM >= 8 * 1024 * 1024 * 1024 else {
-    // Show "Z-Image needs a newer iPhone" instead of trying to load.
-    return
-}
+```bash
+MIRAGE_TEST_MODELS_DIR=/path/to/bundle MIRAGE_TEST_OUTPUT=/tmp/eight.png \
+  EDGE=512 STEPS=8 ./Scripts/profile-image.sh
 ```
 
----
+On a 24 GB M2 the eight-step 512×512 generation took 82.8 s after load and the nine-step comparison took 98.7 s. Both used the tiny decoder. Load, thermal state and contention affect results. Separate full-decoder trials at this size took about 18–27 s on the CPU and 6 s with Metal for the final decode. These are engineering observations on one Mac. Benchmark on the intended device.
 
-## Performance (rough)
+## Streaming speech
 
-Numbers from a 1024×1024 generation at the recommended step count for each family.
+Initialize `SpeechEngine` with the matching talker and codec GGUFs. Select a voice from `speakers`. Call `try await engine.synthesize(text, speaker: voice) { samples in … }`. The closure receives mono Float PCM at 24 kHz on a native worker. Enqueue it on a bounded player and return promptly. Returning `false` stops that request. Calling `cancel()` on the owning Swift task also reaches the native decode loop. A later utterance can use the same engine.
 
-| Device | Z-Image-Turbo Q3 (9 steps) | SDXL-Turbo Q4 (4 steps) | SD3.5-Medium Q4 (28 steps) |
-|---|---|---|---|
-| iPhone 17 Pro | ~3 min | ~30 s | ~5 min |
-| iPhone 16 Pro | ~5 min | ~45 s | ~8 min |
-| M2 / M3 Mac | ~7 min | ~30 s | ~3 min |
-
-These are **engine-side wall-clock** times, not including the first-time model load (multi-GB read + GPU upload, ~10-30 s once per app launch).
-
-For "feels fast" generation on iPhone, ship the Turbo variants - they're distilled to 4-9 steps vs the 28-50 steps a non-turbo model needs.
-
----
-
-## How it works
-
-```
-                                        ┌─────────────────────┐
-your prompt + model paths               │   Mirage (Swift) │
-       │                                │  ┌───────────────┐  │
-       ▼                                │  │ public  API   │  │
-   ┌───────┐    actor isolation         │  └──────┬────────┘  │
-   │Engine │  ◄──────────────────────────┼────────┘           │
-   │ actor │                             │                    │
-   └───┬───┘                             │   CMirage (C)   │
-       │ mirage_generate(...)              │  ┌───────────────┐ │
-       ▼                                 │  │ MirageC.cpp│ │
-   ┌──────────────────────────────────┐  │  └──────┬────────┘ │
-   │  stable-diffusion.cpp / ggml     │  │         │          │
-   │  + Metal backend (compute kernels)│ │         ▼          │
-   └──────────────────────────────────┘  │   sdcpp.xcframework│
-       │                                 │   (prebuilt binary)│
-       ▼                                 └─────────────────────┘
-   CGImage (you decide what to do with it)
-```
-
-- **Public Swift API** is one `actor Engine` + `Engine.generate(_:)` returning `CGImage`. Actor isolation serializes calls because the underlying C++ context isn't thread-safe against itself.
-- **C bridge** is a 12-symbol header (`MirageC.h`) that's deliberately tiny so upstream sd.cpp churn doesn't reach Swift.
-- **Native engine** is `stable-diffusion.cpp` (MIT) running on `ggml-metal`. We compile it into an XCFramework so SPM consumers don't need cmake/ninja installed.
-
----
+The actors serialize calls per engine. Keep only one large model active at a time on memory-constrained devices. A short utterance on a 24 GB M2 showed process footprints of about 2.40 GB for the 0.6B Q8 custom voice and 3.47 GB for the 1.7B version, each including the 12 Hz Q8 codec and the test harness. Measure longer segments on target hardware before choosing a memory threshold.
 
 ## Getting the XCFramework
 
-Two ways - fetch the prebuilt one (fast path, what app devs want):
-
-```bash
-./Scripts/fetch-xcframework.sh        # downloads the latest sdcpp-* release (~30 s)
-```
-
-…or rebuild it from the vendored sources (required whenever
-`Sources/CMirage/vendor` changes; publish the result as a new `sdcpp-*`
-release so fetchers stay current):
+To build directly from source, run the appropriate build command. Use `MIRAGE_JOBS` to control Ninja parallelism.
 
 ```bash
 git submodule update --init --recursive
@@ -377,27 +167,28 @@ Then `swift build` / `swift test` work normally.
 swift test --filter MirageSmokeTests
 
 # Heavy integration (requires a folder with model files)
-MIRAGE_TEST_MODELS_DIR=$HOME/Downloads/kiln-models \
+MIRAGE_TEST_MODELS_DIR=$HOME/Downloads/mirage-models \
     swift test --filter MirageHeavyIntegrationTests
+
+# Synthesize, cancel, reuse and release a custom voice without playback
+MIRAGE_TEST_SPEECH_DIR=/path/to/speech \
+    MIRAGE_TEST_TALKER=qwen-talker-0.6b-customvoice-Q8_0.gguf \
+    swift test --filter MirageSpeechTests
 ```
 
-The heavy tests load real multi-GB weights and generate small images. They're gated on `MIRAGE_TEST_MODELS_DIR` so CI doesn't try to ship 6+ GB through every PR.
-
----
+The integration tests skip without local weights. The speech test expects `qwen-tokenizer-12hz-Q8_0.gguf` next to the talker. Repeat with the 1.7B talker to exercise both sizes. The image tests check signal, dimensions, repeatability, cancellation and CPU/Metal decoder selection.
 
 ## Limitations
 
-- **Generation is slow on iPhone.** Even the Turbo variants take 3-10 minutes for a 1024² image. Show a clear progress UI. SDXL-Turbo at 512² is the closest thing to interactive (~30 s on iPhone 17 Pro).
-- **No upscaler integration yet.** sd.cpp supports ESRGAN/4x; we haven't surfaced it in the Swift API. Drop a feature request if you need it.
-- **No LoRA / textual inversion API yet.** sd.cpp supports them; we just haven't surfaced them. Easy to add when needed.
-- **ControlNet not exposed.** Same story.
-- **iOS Simulator works** for smoke tests, but the Simulator's Metal stack is much slower than a real device - don't benchmark there.
+- The native bridge supports ESRGAN upscaling, image and video generation, and Qwen3 speech. LoRA, textual inversion and ControlNet controls are outside the current Swift API.
+- Test physical memory, heat, background transitions and audio interruptions on hardware. Simulator speed is not representative.
+- The loader accepts local paths. Hosts need to validate artifact identity and integrity before passing them in.
 
 ---
 
 ## Built by
 
-[Haplo](https://haplo.app) - on-device AI for iOS. The same engine powers Haplo's in-app image generation.
+[Haplo](https://haploapp.com) - on-device AI for iOS. The same engine powers Haplo's in-app image generation.
 
 If Mirage shows up in your app, [tell us about it](https://twitter.com/jc_builds).
 
@@ -406,6 +197,7 @@ If Mirage shows up in your app, [tell us about it](https://twitter.com/jc_builds
 ## Credits
 
 - [`stable-diffusion.cpp`](https://github.com/leejet/stable-diffusion.cpp) - the engine doing all the actual work
+- [`qwentts.cpp`](https://github.com/ServeurpersoCom/qwentts.cpp) for speech synthesis
 - [`ggml`](https://github.com/ggml-org/ggml) - the tensor library underneath
 - Apple's Metal team - for `ggml-metal` working at all on a phone
 ---

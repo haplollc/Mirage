@@ -3,7 +3,7 @@
 # Build sd.cpp + ggml + our C wrapper into a fat XCFramework that covers:
 #   - macos-arm64      (Apple Silicon Macs)
 #   - ios-arm64        (iPhones / iPads)
-#   - ios-arm64_x86_64-simulator (Xcode iOS Simulator)
+#   - ios-arm64-simulator (Xcode iOS Simulator)
 #
 # Output: Frameworks/sdcpp.xcframework
 #
@@ -24,7 +24,24 @@ mkdir -p "$OUT_DIR" "$BUILD_ROOT"
 
 WHICH="${1:-all}"
 
+JOBS="${MIRAGE_JOBS:-4}"
+case "$WHICH" in
+    macos|ios|all) ;;
+    *) echo "Usage: $0 [macos|ios|all]" >&2; exit 2 ;;
+esac
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "MIRAGE_JOBS must be positive" >&2; exit 2; }
+
 # ----- helpers -----
+
+contains_api() {
+    local SYMBOLS
+    SYMBOLS=$(nm -gU "$1" 2>/dev/null | awk '{print $NF}') || return 1
+    while read -r sym; do
+        [[ "$sym" == _mirage_* ]] || continue
+        grep -Fxq "$sym" <<< "$SYMBOLS" || return 1
+    done < "$ROOT/Scripts/mirage-exported-symbols.txt"
+    return 0
+}
 
 build_slice() {
     local PLATFORM=$1    # MAC_ARM64 | IOS | SIMULATOR_ARM64
@@ -35,7 +52,10 @@ build_slice() {
     local EXTRA_CMAKE="${6:-}"
 
     local BUILD_DIR="$BUILD_ROOT/$NAME"
-    rm -rf "$BUILD_DIR"
+    if [[ -f "$BUILD_DIR/CMakeCache.txt" ]] &&
+        ! grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$SD_DIR" "$BUILD_DIR/CMakeCache.txt"; then
+        rm -r "$BUILD_DIR"
+    fi
     mkdir -p "$BUILD_DIR"
 
     echo "==> Configuring sd.cpp for $NAME"
@@ -83,7 +103,7 @@ build_slice() {
     fi
 
     echo "==> Building sd.cpp for $NAME"
-    ninja -C "$BUILD_DIR" stable-diffusion
+    ninja -j "$JOBS" -C "$BUILD_DIR" stable-diffusion
 
     echo "==> Compiling our C wrapper for $NAME"
     local WRAP_OBJ="$BUILD_DIR/MirageC.o"
@@ -121,8 +141,13 @@ build_slice() {
     printf '#pragma once\n#define QWEN_VERSION "%s"\n' \
         "$(git -C "$TTS_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)" > "$TTS_GEN/version.h"
     local TTS_OBJS=()
+    # Both vendors define a global BPETokenizer with incompatible layouts.
+    # ld -r coalesces their weak destructors *before* symbol hiding, causing
+    # qt_free to destroy the speech model with the diffusion implementation.
+    # Give the speech type its own name in every speech translation unit.
+    local TTS_FLAGS=(-DQWEN_STATIC -DBPETokenizer=MirageSpeechBPETokenizer)
     for src in qwen pipeline-tts pipeline-codec; do
-        clang++ -c -std=c++17 -O3 -DNDEBUG -DQWEN_STATIC \
+        clang++ -c -std=c++17 -O3 -DNDEBUG "${TTS_FLAGS[@]}" \
             $SDK_FLAG $TARGET_FLAG \
             -I"$TTS_DIR/src" -I"$TTS_GEN" \
             -I"$SD_DIR/ggml/include" \
@@ -130,13 +155,28 @@ build_slice() {
             -o "$BUILD_DIR/qwentts-$src.o"
         TTS_OBJS+=("$BUILD_DIR/qwentts-$src.o")
     done
-    clang++ -c -std=c++17 -O2 -DQWEN_STATIC \
+    clang++ -c -std=c++17 -O2 "${TTS_FLAGS[@]}" \
         $SDK_FLAG $TARGET_FLAG \
         -I"$WRAP_DIR/include" \
         -I"$TTS_DIR/src" \
         "$WRAP_DIR/sd/MirageTTS.cpp" \
         -o "$BUILD_DIR/MirageTTS.o"
     TTS_OBJS+=("$BUILD_DIR/MirageTTS.o")
+
+    # Detect new shared definitions in either library before partial link.
+    # Exclude standard library templates and compiler-generated symbols.
+    local TTS_NAMES="$BUILD_DIR/qwentts-defined.txt"
+    local SD_NAMES="$BUILD_DIR/sdcpp-defined.txt"
+    local OVERLAP="$BUILD_DIR/vendor-overlap.txt"
+    nm -gU "${TTS_OBJS[@]}" | awk '{print $NF}' | LC_ALL=C sort -u > "$TTS_NAMES"
+    nm -gU "$BUILD_DIR/libstable-diffusion.a" | awk '{print $NF}' | LC_ALL=C sort -u > "$SD_NAMES"
+    LC_ALL=C comm -12 "$TTS_NAMES" "$SD_NAMES" | \
+        awk '/^(__Z(NK?|T[ISV])?[0-9]+[A-Za-z]|_[A-Za-z])/' > "$OVERLAP"
+    if [[ -s "$OVERLAP" ]]; then
+        echo "Overlapping symbols in qwentts and sd.cpp on $NAME" >&2
+        c++filt < "$OVERLAP" >&2
+        exit 1
+    fi
 
     # Partial-link all sd.cpp/ggml objects into a single .o, hiding every
     # symbol except the public mirage_* C ABI. This is essential: HaploAI
@@ -172,7 +212,7 @@ build_slice() {
         "${TTS_OBJS[@]}" \
         -o "$PRELINK_OBJ"
 
-    # Sanity-check: only the six mirage_* symbols should be globally exported.
+    # Sanity-check: only the mirage_* symbols should be globally exported.
     # NB: use `set +e` around grep — when symbol hiding works, the grep finds
     # nothing and returns non-zero, which would otherwise trip pipefail and
     # silently kill the script.
@@ -191,6 +231,10 @@ build_slice() {
         exit 1
     fi
 
+    if ! contains_api "$PRELINK_OBJ"; then
+        echo "Missing exported mirage_* symbols in $NAME" >&2
+        exit 1
+    fi
     # Wrap the relinked .o in a static archive so SPM's binary target accepts it.
     local OUT_LIB="$BUILD_DIR/libmirage-sdcpp.a"
     rm -f "$OUT_LIB"
@@ -213,22 +257,28 @@ esac
 # ----- assemble XCFramework -----
 
 echo "==> Assembling sdcpp.xcframework"
-rm -rf "$OUT_DIR/sdcpp.xcframework"
+STAGE=$(mktemp -d "$OUT_DIR/.build.XXXXXXXX")
+trap 'rm -r "$STAGE"' EXIT
 
-XC_ARGS=""
+XC_ARGS=()
 for slice in macos-arm64 ios-arm64 ios-sim; do
     LIB="$BUILD_ROOT/$slice/libmirage-sdcpp.a"
-    if [ -f "$LIB" ]; then
-        XC_ARGS="$XC_ARGS -library $LIB -headers $WRAP_DIR/include"
+    if [[ -f "$LIB" ]] && contains_api "$LIB"; then
+        XC_ARGS+=(-library "$LIB" -headers "$WRAP_DIR/include")
     fi
 done
-
-if [ -z "$XC_ARGS" ]; then
-    echo "No slices built — nothing to assemble." >&2
+if [[ ${#XC_ARGS[@]} -eq 0 ]]; then
+    echo "No compatible slices available" >&2
     exit 1
 fi
 
-xcodebuild -create-xcframework $XC_ARGS -output "$OUT_DIR/sdcpp.xcframework"
+xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "$STAGE/sdcpp.xcframework"
+DEST="$OUT_DIR/sdcpp.xcframework"
+if [[ -d "$DEST" ]]; then mv "$DEST" "$STAGE/previous"; fi
+if ! mv "$STAGE/sdcpp.xcframework" "$DEST"; then
+    if [[ -d "$STAGE/previous" ]]; then mv "$STAGE/previous" "$DEST"; fi
+    exit 1
+fi
 
 echo
 echo "==> Done: $OUT_DIR/sdcpp.xcframework"

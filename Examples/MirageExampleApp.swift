@@ -25,6 +25,11 @@ import Mirage
 
 @main
 struct MirageExampleApp: App {
+    init() {
+        setenv("GGML_METAL_TENSOR_DISABLE", "1", 1)
+        setenv("GGML_METAL_FUSION_DISABLE", "1", 1)
+    }
+
     var body: some Scene {
         WindowGroup {
             GenerateView()
@@ -38,7 +43,7 @@ struct GenerateView: View {
     @State private var prompt: String = "a corgi in a spacesuit on the surface of Mars, photorealistic"
     @State private var image: CGImage?
     @State private var status: String = "Ready."
-    @State private var isWorking: Bool = false
+    @State private var work: Task<Void, Never>?
     @State private var engine: Engine?
 
     var body: some View {
@@ -63,21 +68,18 @@ struct GenerateView: View {
                 .lineLimit(3...6)
                 .textFieldStyle(.roundedBorder)
 
-            Button(action: generate) {
-                if isWorking {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                } else {
-                    Text("Generate")
-                        .bold()
-                        .frame(maxWidth: .infinity)
-                }
+            if let work {
+                Button("Stop") { work.cancel() }
+                    .buttonStyle(.bordered)
+            } else {
+                Button("Generate", action: generate)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(engine == nil || prompt.isEmpty)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(isWorking || prompt.isEmpty)
+            if image != nil { Text(status).font(.caption) }
         }
         .padding()
+        .onDisappear { work?.cancel() }
         .task {
             await loadEngineIfNeeded()
         }
@@ -91,13 +93,15 @@ struct GenerateView: View {
         guard engine == nil else { return }
         status = "Loading model… (multi-GB, ~10-30 s first time)"
         do {
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
             let models = ModelFiles(
                 diffusionModel: docs.appendingPathComponent("z-image-turbo-Q3_K_M.gguf"),
                 vae: docs.appendingPathComponent("ae.safetensors"),
                 textEncoder: docs.appendingPathComponent("Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
             )
-            engine = try Engine(models: models)
+            let loaded = try await Task.detached { try Engine(models: models) }.value
+            try Task.checkCancellation()
+            engine = loaded
             status = "Engine ready. Tap Generate."
         } catch {
             status = "Failed to load engine: \(error)"
@@ -112,21 +116,22 @@ struct GenerateView: View {
             return
         }
         let promptCopy = prompt
-        isWorking = true
         status = "Generating…"
 
-        Task {
-            defer { isWorking = false }
+        work = Task {
+            defer { work = nil }
             do {
                 let cg = try await engine.generate(.init(
                     prompt: promptCopy,
-                    width: 1024,
-                    height: 1024,
-                    steps: 9,
+                    width: 512,
+                    height: 512,
+                    steps: 8,
                     cfgScale: 1.0
                 ))
                 image = cg
                 status = "Done."
+            } catch is CancellationError {
+                status = "Stopped."
             } catch {
                 status = "\(error)"
             }
