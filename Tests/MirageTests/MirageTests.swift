@@ -57,6 +57,27 @@ final class MirageSmokeTests: XCTestCase {
         XCTAssertNil(mirage_generate_with_preview(nil, nil, 1, nil, nil))
     }
 
+    func testAdaptivePreviewRequiresATinyDecoderAndSafeFrameBounds() throws {
+        final class Results: @unchecked Sendable { var widths: [Int] = [] }
+        let results = Results()
+        let receiver = MiragePreviewReceiver(interval: 2, select: { step, tiny in
+            step == 2 ? .projection : step == 4 ? .decode : .skip
+        }) { _, image in results.widths.append(image.width) }
+        XCTAssertEqual(receiver.choice(step: 0, tiny: true), .skip)
+        XCTAssertEqual(receiver.choice(step: 2, tiny: false), .projection)
+        XCTAssertEqual(receiver.choice(step: 4, tiny: false), .skip)
+        XCTAssertEqual(receiver.choice(step: 4, tiny: true), .decode)
+        XCTAssertEqual(receiver.choice(step: 8, tiny: true), .skip)
+        let pixels = [UInt8](repeating: 72, count: 3 * 1024)
+        pixels.withUnsafeBufferPointer { bytes in
+            receiver.receive(step: 4, pixels: bytes.baseAddress, width: 1024, height: 1, channels: 3)
+            receiver.receive(step: 4, pixels: bytes.baseAddress, width: 1025, height: 1, channels: 3)
+        }
+        XCTAssertEqual(results.widths, [1024])
+        XCTAssertNil(mirage_generate_with_adaptive_preview(nil, nil, 2, nil, nil, nil))
+        XCTAssertNil(mirage_ctx_create_with_previews(nil, false, true))
+    }
+
     func testRejectUnrepresentableAndNonfiniteInputs() throws {
         XCTAssertEqual(GenerationRequest(prompt: "Test").steps, 8)
         XCTAssertNoThrow(try GenerationRequest(prompt: "Test", customSigmas: [1, 0.9, 0]).validate())

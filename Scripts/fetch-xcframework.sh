@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=haplollc/Mirage
-tag=sdcpp-0.4.2
+tag=sdcpp-0.4.3
 asset=sdcpp.xcframework.zip
 
 from_source() {

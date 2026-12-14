@@ -79,6 +79,9 @@ public struct ModelFiles: Sendable {
     /// the full VAE: a ~23 MB file replacing 1.4 GB, and seconds of decode
     /// instead of minutes, at the cost of softer texture.
     public var taeDecoder: URL?
+    /// For a full-quality render, a compatible tiny decoder can run
+    /// selected previews without ever replacing the final VAE.
+    public var previewDecoder: URL?
     /// Optional external `tokenizer.json`, for text encoders whose GGUF
     /// vocabulary differs from the one the model expects (Ming-Image's
     /// Ling-mini-2.0, MOSS-Image's Qwen3.5). Nil uses the encoder's own.
@@ -252,6 +255,14 @@ public enum MirageError: Error, CustomStringConvertible, Sendable {
 
 // MARK: - Engine
 
+/// A per-step decision on the sampling thread. A detailed request is
+/// possible only when a compatible tiny decoder is already loaded.
+public enum PreviewPass: Int32, Sendable {
+    case skip = 0
+    case projection = 1
+    case decode = 2
+}
+
 /// The renderer lends a tiny buffer for one synchronous callback. Always
 /// copy it before returning. Do not wrap those bytes in makeCGImage(taking:),
 /// which is for full output buffers whose ownership passes to Swift.
@@ -259,13 +270,24 @@ final class MiragePreviewReceiver: Sendable {
     let interval: Int32
     let handler: @Sendable (Int, CGImage) -> Void
 
-    init(interval: Int, handler: @escaping @Sendable (Int, CGImage) -> Void) {
+    let select: (@Sendable (Int, Bool) -> PreviewPass)?
+
+    init(interval: Int, select: (@Sendable (Int, Bool) -> PreviewPass)? = nil,
+         handler: @escaping @Sendable (Int, CGImage) -> Void) {
+        self.select = select
         self.interval = Int32(clamping: max(interval, 1))
         self.handler = handler
     }
 
+    func choice(step: Int32, tiny: Bool) -> PreviewPass {
+        guard step > 0, !Task.isCancelled else { return .skip }
+        let value = select?(Int(step), tiny) ?? .projection
+        return value == .decode && !tiny ? .skip : value
+    }
+
     func receive(step: Int32, pixels: UnsafePointer<UInt8>?, width: Int32, height: Int32, channels: Int32) {
-        guard step > 0, (1...512).contains(width), (1...512).contains(height),
+        let limit: Int32 = select == nil ? 512 : 1024
+        guard step > 0, (1...limit).contains(width), (1...limit).contains(height),
               channels == 3 || channels == 4, let pixels, !Task.isCancelled else { return }
         let row = Int(width * channels)
         let alpha = channels == 4 ? CGImageAlphaInfo.last : CGImageAlphaInfo.none
@@ -302,7 +324,8 @@ public actor Engine {
         let vae = models.vae?.path
         let llm = models.textEncoder?.path
         let t5 = models.t5Encoder?.path
-        let tae = models.taeDecoder?.path
+        let previewOnly = models.taeDecoder == nil && models.previewDecoder != nil
+        let tae = (models.taeDecoder ?? models.previewDecoder)?.path
         let tokenizer = models.tokenizer?.path
 
         func withOptionalCString<T>(_ s: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {
@@ -325,7 +348,7 @@ public actor Engine {
                                     tokenizer_path: tokPtr
                                 )
                                 return withUnsafePointer(to: &paths) { pp -> OpaquePointer? in
-                                    mirage_ctx_create_with_decoder(pp, decodeOnMetal)
+                                    mirage_ctx_create_with_previews(pp, decodeOnMetal, previewOnly)
                                 }
                             }
                         }
@@ -358,7 +381,16 @@ public actor Engine {
     /// return promptly. A host must apply its own output policy to previews.
     public func generate(_ request: GenerationRequest, previewEvery interval: Int,
                          preview: (@Sendable (Int, CGImage) -> Void)?) async throws -> CGImage {
-        let receiver = preview.map { MiragePreviewReceiver(interval: interval, handler: $0) }
+        try await generate(request, previewEvery: interval, selectPreview: nil, preview: preview)
+    }
+
+    /// Decide before an intermediate is allocated. The selector is passed
+    /// the actual step and decoder readiness. Do not block or start work
+    /// on this callback. Preview data is independent from final output.
+    public func generate(_ request: GenerationRequest, previewEvery interval: Int,
+                         selectPreview: (@Sendable (Int, Bool) -> PreviewPass)?,
+                         preview: (@Sendable (Int, CGImage) -> Void)?) async throws -> CGImage {
+        let receiver = preview.map { MiragePreviewReceiver(interval: interval, select: selectPreview, handler: $0) }
         try request.validate()
         let signal = SamplingCancellation()
         return try await withTaskCancellationHandler {
@@ -392,8 +424,12 @@ public actor Engine {
                     return withUnsafePointer(to: &params) { pp in
                         guard let receiver else { return mirage_generate(self.ctx, pp) }
                         return withExtendedLifetime(receiver) {
-                            mirage_generate_with_preview(self.ctx, pp, receiver.interval,
-                                { step, pixels, width, height, channels, userData in
+                            mirage_generate_with_adaptive_preview(self.ctx, pp, receiver.interval,
+                                { step, tiny, userData in
+                                    guard let userData else { return 0 }
+                                    let target = Unmanaged<MiragePreviewReceiver>.fromOpaque(userData).takeUnretainedValue()
+                                    return target.choice(step: step, tiny: tiny).rawValue
+                                }, { step, pixels, width, height, channels, userData in
                                     guard let userData else { return }
                                     let target = Unmanaged<MiragePreviewReceiver>.fromOpaque(userData).takeUnretainedValue()
                                     target.receive(step: step, pixels: pixels, width: width, height: height, channels: channels)

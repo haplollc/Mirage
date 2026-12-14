@@ -136,6 +136,10 @@ mirage_ctx* mirage_ctx_create(const mirage_model_paths* paths);
 /// original entry point retains the CPU decoder for existing clients.
 mirage_ctx* mirage_ctx_create_with_decoder(const mirage_model_paths* paths, bool metal_decoder);
 
+/// When preview_only is true, use the tiny decoder only during sampling
+/// and retain the caller's full VAE for the final output.
+mirage_ctx* mirage_ctx_create_with_previews(const mirage_model_paths* paths, bool metal_decoder, bool preview_only);
+
 /// Tear down an engine context and release its weights.
 void mirage_ctx_free(mirage_ctx* ctx);
 
@@ -161,6 +165,14 @@ typedef void (*mirage_preview_cb)(int32_t step, const uint8_t* pixels,
 mirage_image* mirage_generate_with_preview(mirage_ctx* ctx, const mirage_gen_params* params,
                                           int32_t interval, mirage_preview_cb preview,
                                           void* user_data);
+
+/// A synchronous choice before any per-frame allocation. Return 0 to skip,
+/// 1 to project, or 2 for a detailed decode only if tiny_ready is true.
+/// No selector or frame callback outlives the generate call.
+typedef int32_t (*mirage_preview_selector)(int32_t step, bool tiny_ready, void* user_data);
+mirage_image* mirage_generate_with_adaptive_preview(mirage_ctx* ctx, const mirage_gen_params* params,
+                                                   int32_t interval, mirage_preview_selector select_preview,
+                                                   mirage_preview_cb preview, void* user_data);
 
 /// Release an image returned by `mirage_generate`.
 void mirage_free_image(mirage_image* img);

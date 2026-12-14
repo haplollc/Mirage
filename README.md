@@ -81,6 +81,20 @@ let finalImage = try await engine.generate(request, previewEvery: 2) { step, ima
 
 The callback borrows the sampling thread. Return promptly and never wait for a second render in it. The image owns a copy of its small pixel buffer. The final output still comes from the decoder. Some models have no projection. Keep a progress indicator available. Native preview registration is scoped to one call because the underlying sampler uses a process-wide callback. The original overload has no projection cost.
 
+To keep the final VAE and use a compatible tiny decoder only for selected previews, set `models.previewDecoder` to its local URL before creating the engine. If you set `taeDecoder`, that choice also applies to the final image. Use `selectPreview` to choose before allocating intermediate pixels.
+
+```swift
+let image = try await engine.generate(request, previewEvery: 2, selectPreview: { step, ready in
+    if step == 2 { return .projection }
+    if step == 4 && ready { return .decode }
+    return .skip
+}) { step, preview in
+    // Check the image before presenting it. Stop work when the view disappears.
+}
+```
+
+The selector also runs on the sampling thread. Use bounded checks of visibility, thermal conditions and available memory. A missing tiny decoder skips a requested detail pass. The final VAE still runs normally. A hidden view can return `.skip` to avoid copying the latent tensor. Run `Scripts/test-preview.sh` with the default sanitizers and again with `MIRAGE_SANITIZER=thread` to check callback isolation.
+
 See [the SwiftUI example](Examples/MirageExampleApp.swift). Use `MIRAGE_DEBUG_LOG=1` only with synthetic inputs in development. Native logs can include prompts and local paths.
 
 ## Running on iPhone
@@ -158,7 +172,7 @@ The actors serialize calls per engine. Keep only one large model active at a tim
 
 ## Getting the XCFramework
 
-To build directly from source, run the appropriate build command. Use `MIRAGE_JOBS` to control Ninja parallelism.
+Run `./Scripts/fetch-xcframework.sh` to fetch the matching archive and check the release digest, headers and exports. If the archive is unavailable, the script builds the pinned sources. To build directly from source, run the appropriate build command. Use `MIRAGE_JOBS` to control Ninja parallelism.
 
 ```bash
 git submodule update --init --recursive

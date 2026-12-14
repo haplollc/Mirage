@@ -10,4 +10,4 @@ xcrun clang++ -std=c++17 -g -O1 -Wl,-dead_strip -fsanitize="${MIRAGE_SANITIZER:-
     -I"$wrap/sd" -I"$wrap/include" -I"$sd/include" -I"$sd/ggml/include" \
     Tests/Native/ScopedPreviewTests.cpp -o "$out/preview"
 "$out/preview"
-echo "600 simulated renders passed."
+echo "800 simulated renders passed."

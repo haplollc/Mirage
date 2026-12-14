@@ -108,6 +108,15 @@ extern "C" mirage_ctx* mirage_ctx_create(const mirage_model_paths* paths) {
 }
 
 extern "C" mirage_ctx* mirage_ctx_create_with_decoder(const mirage_model_paths* paths, bool metal_decoder) {
+    return mirage_ctx_create_with_previews(paths, metal_decoder, false);
+}
+
+extern "C" mirage_ctx* mirage_ctx_create_with_previews(const mirage_model_paths* paths, bool metal_decoder,
+                                                      bool preview_only) {
+    if (preview_only && (!paths || !paths->vae_path || !paths->taesd_path)) {
+        set_last_error("A dedicated preview decoder requires both VAE and TAE weights.");
+        return nullptr;
+    }
     if (!paths || !paths->diffusion_model_path) {
         set_last_error("mirage_ctx_create: diffusion_model_path is required");
         return nullptr;
@@ -132,6 +141,7 @@ extern "C" mirage_ctx* mirage_ctx_create_with_decoder(const mirage_model_paths* 
     if (paths->llm_path) { p.llm_path = paths->llm_path; }
     if (paths->t5xxl_path) { p.t5xxl_path = paths->t5xxl_path; }
     if (paths->taesd_path) { p.taesd_path = paths->taesd_path; }
+    p.tae_preview_only = preview_only;
     if (paths->tokenizer_path) { p.tokenizer = paths->tokenizer_path; }
 
     // Memory model (upstream 2026-09 residency rework): module placement is
@@ -218,15 +228,32 @@ struct ScopedPreview {
     std::shared_lock<std::shared_mutex> ordinary{preview_mutex, std::defer_lock};
     std::unique_lock<std::shared_mutex> exclusive{preview_mutex, std::defer_lock};
     mirage_preview_cb callback;
+    mirage_preview_selector selector;
     void* user;
+    int detailed_step = 0;
+    bool within_budget = false;
 
-    ScopedPreview(int32_t interval, mirage_preview_cb cb, void* data) : callback(cb), user(data) {
+    ScopedPreview(int32_t interval, mirage_preview_selector select_preview, mirage_preview_cb cb, void* data)
+        : callback(cb), selector(select_preview), user(data) {
         if (!cb) {
             ordinary.lock();
             return;
         }
         exclusive.lock();
         sd_set_preview_callback(receive, PREVIEW_PROJ, interval > 0 ? interval : 1, true, false, this);
+        if (selector) sd_set_preview_selector(choose);
+    }
+
+    static preview_t choose(int step, bool tiny_ready, void* context) {
+        auto* slot = static_cast<ScopedPreview*>(context);
+        if (!slot || !slot->selector || step <= 0) return PREVIEW_NONE;
+        tiny_ready = tiny_ready && slot->within_budget;
+        int mode = slot->selector(step, tiny_ready, slot->user);
+        slot->detailed_step = 0;
+        if (mode == 1) return PREVIEW_PROJ;
+        if (mode != 2 || !tiny_ready) return PREVIEW_NONE;
+        slot->detailed_step = step;
+        return PREVIEW_TAE;
     }
 
     ~ScopedPreview() {
@@ -236,8 +263,9 @@ struct ScopedPreview {
     static void receive(int step, int count, sd_image_t* frames, bool noisy, void* context) {
         if (!context || noisy || step <= 0 || count != 1 || !frames || !valid_frame(frames[0])) return;
         const sd_image_t& frame = frames[0];
-        if (frame.width > 512 || frame.height > 512) return;
         auto* slot = static_cast<ScopedPreview*>(context);
+        const uint32_t limit = slot->detailed_step == step ? 1024 : 512;
+        if (frame.width > limit || frame.height > limit) return;
         slot->callback(step, frame.data, frame.width, frame.height, frame.channel, slot->user);
     }
 };
@@ -250,6 +278,12 @@ extern "C" mirage_image* mirage_generate(mirage_ctx* ctx, const mirage_gen_param
 extern "C" mirage_image* mirage_generate_with_preview(mirage_ctx* ctx, const mirage_gen_params* params,
                                                        int32_t interval, mirage_preview_cb preview,
                                                        void* user_data) {
+    return mirage_generate_with_adaptive_preview(ctx, params, interval, nullptr, preview, user_data);
+}
+
+extern "C" mirage_image* mirage_generate_with_adaptive_preview(mirage_ctx* ctx, const mirage_gen_params* params,
+                                                              int32_t interval, mirage_preview_selector select_preview,
+                                                              mirage_preview_cb preview, void* user_data) {
     if (!ctx || !ctx->sd) {
         set_last_error("mirage_generate: invalid context");
         return nullptr;
@@ -283,7 +317,9 @@ extern "C" mirage_image* mirage_generate_with_preview(mirage_ctx* ctx, const mir
     int num_images = 0;
     bool ok = false;
     {
-        ScopedPreview guard(interval, preview, user_data);
+        // Guarantee the decoder budget before selecting an expensive preview.
+        ScopedPreview guard(interval, select_preview, preview, user_data);
+        guard.within_budget = g.width <= 1024 && g.height <= 1024 && g.batch_count == 1;
         ok = generate_image(ctx->sd, &g, &result, &num_images);
     }
     if (!ok || !result || num_images <= 0 || !valid_frame(result[0])) {
