@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <shared_mutex>
 
 // MARK: - Thread-local error buffer
 
@@ -207,7 +208,48 @@ extern "C" void mirage_ctx_cancel(mirage_ctx* ctx) {
 
 // MARK: - Generation
 
+namespace {
+// sd.cpp stores the preview function and user data process-wide. A render
+// with a callback owns that slot until sampling returns, including on native
+// failures and cancellation. Plain renders can still run concurrently.
+std::shared_mutex preview_mutex;
+
+struct ScopedPreview {
+    std::shared_lock<std::shared_mutex> ordinary{preview_mutex, std::defer_lock};
+    std::unique_lock<std::shared_mutex> exclusive{preview_mutex, std::defer_lock};
+    mirage_preview_cb callback;
+    void* user;
+
+    ScopedPreview(int32_t interval, mirage_preview_cb cb, void* data) : callback(cb), user(data) {
+        if (!cb) {
+            ordinary.lock();
+            return;
+        }
+        exclusive.lock();
+        sd_set_preview_callback(receive, PREVIEW_PROJ, interval > 0 ? interval : 1, true, false, this);
+    }
+
+    ~ScopedPreview() {
+        if (callback) sd_set_preview_callback(nullptr, PREVIEW_NONE, 1, true, false, nullptr);
+    }
+
+    static void receive(int step, int count, sd_image_t* frames, bool noisy, void* context) {
+        if (!context || noisy || step <= 0 || count != 1 || !frames || !valid_frame(frames[0])) return;
+        const sd_image_t& frame = frames[0];
+        if (frame.width > 512 || frame.height > 512) return;
+        auto* slot = static_cast<ScopedPreview*>(context);
+        slot->callback(step, frame.data, frame.width, frame.height, frame.channel, slot->user);
+    }
+};
+} // namespace
+
 extern "C" mirage_image* mirage_generate(mirage_ctx* ctx, const mirage_gen_params* params) {
+    return mirage_generate_with_preview(ctx, params, 1, nullptr, nullptr);
+}
+
+extern "C" mirage_image* mirage_generate_with_preview(mirage_ctx* ctx, const mirage_gen_params* params,
+                                                       int32_t interval, mirage_preview_cb preview,
+                                                       void* user_data) {
     if (!ctx || !ctx->sd) {
         set_last_error("mirage_generate: invalid context");
         return nullptr;
@@ -239,8 +281,12 @@ extern "C" mirage_image* mirage_generate(mirage_ctx* ctx, const mirage_gen_param
 
     sd_image_t* result = nullptr;
     int num_images = 0;
-    if (!generate_image(ctx->sd, &g, &result, &num_images) ||
-        !result || num_images <= 0 || !valid_frame(result[0])) {
+    bool ok = false;
+    {
+        ScopedPreview guard(interval, preview, user_data);
+        ok = generate_image(ctx->sd, &g, &result, &num_images);
+    }
+    if (!ok || !result || num_images <= 0 || !valid_frame(result[0])) {
         release_outputs(result, num_images);
         set_last_error("generate_image failed");
         return nullptr;
@@ -338,7 +384,12 @@ extern "C" mirage_frame_set* mirage_generate_frames(mirage_ctx* ctx, const mirag
     sd_image_t* result = nullptr;
     // audio_out=nullptr is null-guarded upstream: models with an audio
     // branch (MiniMax H3) simply skip audio decode.
-    if (!generate_video(ctx->sd, &v, &result, &num_frames, nullptr, nullptr) ||
+    bool generated = false;
+    {
+        std::shared_lock<std::shared_mutex> guard(preview_mutex);
+        generated = generate_video(ctx->sd, &v, &result, &num_frames, nullptr, nullptr);
+    }
+    if (!generated ||
         !result || num_frames <= 0) {
         release_outputs(result, num_frames);
         set_last_error("generate_video failed");
@@ -418,7 +469,7 @@ extern "C" const char* mirage_last_error(void) {
 }
 
 extern "C" const char* mirage_version(void) {
-    return "0.4.1";
+    return "0.4.2";
 }
 
 // MARK: - Progress callback

@@ -252,6 +252,33 @@ public enum MirageError: Error, CustomStringConvertible, Sendable {
 
 // MARK: - Engine
 
+/// The renderer lends a tiny buffer for one synchronous callback. Always
+/// copy it before returning. Do not wrap those bytes in makeCGImage(taking:),
+/// which is for full output buffers whose ownership passes to Swift.
+final class MiragePreviewReceiver: Sendable {
+    let interval: Int32
+    let handler: @Sendable (Int, CGImage) -> Void
+
+    init(interval: Int, handler: @escaping @Sendable (Int, CGImage) -> Void) {
+        self.interval = Int32(clamping: max(interval, 1))
+        self.handler = handler
+    }
+
+    func receive(step: Int32, pixels: UnsafePointer<UInt8>?, width: Int32, height: Int32, channels: Int32) {
+        guard step > 0, (1...512).contains(width), (1...512).contains(height),
+              channels == 3 || channels == 4, let pixels, !Task.isCancelled else { return }
+        let row = Int(width * channels)
+        let alpha = channels == 4 ? CGImageAlphaInfo.last : CGImageAlphaInfo.none
+        guard let data = CFDataCreate(kCFAllocatorDefault, pixels, row * Int(height)),
+              let provider = CGDataProvider(data: data),
+              let image = CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8,
+                  bitsPerPixel: Int(channels) * 8, bytesPerRow: row, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue), provider: provider,
+                  decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return }
+        handler(Int(step), image)
+    }
+}
+
 /// Owns the loaded model weights for the lifetime of the actor. Create one
 /// engine per model you want to generate against; loading weights is
 /// expensive (multi-GB read + GPU upload). Generation calls are serialized
@@ -323,16 +350,25 @@ public actor Engine {
 
     /// The returned image owns the decoded pixels independently of this engine.
     public func generate(_ request: GenerationRequest) async throws -> CGImage {
+        try await generate(request, previewEvery: 1, preview: nil)
+    }
+
+    /// Delivers small, approximate denoised color projections, if the model
+    /// supports them. The callback executes on the sampling thread and must
+    /// return promptly. A host must apply its own output policy to previews.
+    public func generate(_ request: GenerationRequest, previewEvery interval: Int,
+                         preview: (@Sendable (Int, CGImage) -> Void)?) async throws -> CGImage {
+        let receiver = preview.map { MiragePreviewReceiver(interval: interval, handler: $0) }
         try request.validate()
         let signal = SamplingCancellation()
         return try await withTaskCancellationHandler {
-            try signal.perform(on: ctx) { try generateImage(request) }
+            try signal.perform(on: ctx) { try generateImage(request, receiver: receiver) }
         } onCancel: {
             signal.cancel()
         }
     }
 
-    private func generateImage(_ request: GenerationRequest) throws -> CGImage {
+    private func generateImage(_ request: GenerationRequest, receiver: MiragePreviewReceiver?) throws -> CGImage {
         let promptHolder = request.prompt
         let negHolder = request.negativePrompt ?? ""
 
@@ -354,7 +390,15 @@ public actor Engine {
                         flow_shift: request.flowShift ?? 0
                     )
                     return withUnsafePointer(to: &params) { pp in
-                        mirage_generate(self.ctx, pp)
+                        guard let receiver else { return mirage_generate(self.ctx, pp) }
+                        return withExtendedLifetime(receiver) {
+                            mirage_generate_with_preview(self.ctx, pp, receiver.interval,
+                                { step, pixels, width, height, channels, userData in
+                                    guard let userData else { return }
+                                    let target = Unmanaged<MiragePreviewReceiver>.fromOpaque(userData).takeUnretainedValue()
+                                    target.receive(step: step, pixels: pixels, width: width, height: height, channels: channels)
+                                }, Unmanaged.passUnretained(receiver).toOpaque())
+                        }
                     }
                 }
             }

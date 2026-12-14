@@ -70,6 +70,17 @@ func generate(in directory: URL, prompt: String) async throws -> CGImage {
 
 Reuse a loaded engine across short consecutive requests. `Task.cancel()` signals image and video sampling and requests a stop before the next speech decode step. Wait for the operation to return before loading another multi-GB engine. The loader and individual compute kernels may finish their current work first. Native image and video pixel buffers are owned by the returned CGImages and survive engine release.
 
+For progressive images, use the overload below on an engine whose model supports color projection.
+
+```swift
+let finalImage = try await engine.generate(request, previewEvery: 2) { step, image in
+    // Send this approximate frame to a bounded processing queue.
+    // Apply your output policy before displaying or storing it.
+}
+```
+
+The callback borrows the sampling thread. Return promptly and never wait for a second render in it. The image owns a copy of its small pixel buffer. The final output still comes from the decoder. Some models have no projection. Keep a progress indicator available. Native preview registration is scoped to one call because the underlying sampler uses a process-wide callback. The original overload has no projection cost.
+
 See [the SwiftUI example](Examples/MirageExampleApp.swift). Use `MIRAGE_DEBUG_LOG=1` only with synthetic inputs in development. Native logs can include prompts and local paths.
 
 ## Running on iPhone

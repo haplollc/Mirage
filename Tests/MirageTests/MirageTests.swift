@@ -27,9 +27,34 @@ final class MirageSmokeTests: XCTestCase {
 
     func testNativeVersionStringIsWellFormed() {
         let v = Mirage.nativeVersion
-        XCTAssertEqual(v, "0.4.1", "Rebuild the native engine with Scripts/build-xcframework.sh")
+        XCTAssertEqual(v, "0.4.2", "Rebuild the native engine with Scripts/build-xcframework.sh")
         // Expect MAJOR.MINOR.PATCH.
         XCTAssertEqual(v.split(separator: ".").count, 3, "version not in semver shape: \(v)")
+    }
+
+    func testPreviewCopiesBorrowedPixelsAndRejectsBrokenFrames() throws {
+        final class Results: @unchecked Sendable {
+            var frames: [(Int, CGImage)] = []
+        }
+        let results = Results()
+        let receiver = MiragePreviewReceiver(interval: 0) { step, image in results.frames.append((step, image)) }
+        XCTAssertEqual(receiver.interval, 1)
+        var samples: [UInt8] = [101, 56, 41, 98, 5, 34]
+        samples.withUnsafeBufferPointer { bytes in
+            for (w, h, c) in [(Int32(2), Int32(1), Int32(3)), (-1, 1, 3), (1, 0, 3), (1, 2, 9), (513, 1, 3)] {
+                receiver.receive(step: 3, pixels: bytes.baseAddress, width: w, height: h, channels: c)
+            }
+            receiver.receive(step: 0, pixels: bytes.baseAddress, width: 2, height: 1, channels: 3)
+            receiver.receive(step: 8, pixels: nil, width: 1, height: 1, channels: 3)
+        }
+        samples[0] = 0
+        XCTAssertEqual(results.frames.count, 1)
+        let pair = try XCTUnwrap(results.frames.first)
+        XCTAssertEqual(pair.0, 3)
+        XCTAssertEqual(pair.1.width, 2)
+        let owned = try XCTUnwrap(pair.1.dataProvider?.data)
+        XCTAssertEqual(CFDataGetBytePtr(owned)[0], 101)
+        XCTAssertNil(mirage_generate_with_preview(nil, nil, 1, nil, nil))
     }
 
     func testRejectUnrepresentableAndNonfiniteInputs() throws {
@@ -220,7 +245,14 @@ final class MirageHeavyIntegrationTests: XCTestCase {
             seed: 12345
         )
         let a = try await engine.generate(req)
-        let b = try await engine.generate(req)
+        let projected = expectation(description: "received a sampler preview")
+        projected.assertForOverFulfill = false
+        let b = try await engine.generate(req, previewEvery: 1) { step, frame in
+            XCTAssertTrue((1...4).contains(step))
+            XCTAssertTrue((1...256).contains(frame.width) && (1...256).contains(frame.height))
+            projected.fulfill()
+        }
+        await fulfillment(of: [projected], timeout: 1)
         XCTAssertEqual(a.width, b.width)
         XCTAssertEqual(a.height, b.height)
         // We don't assert byte-identical because GPU non-determinism is

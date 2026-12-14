@@ -149,6 +149,19 @@ void mirage_ctx_cancel(mirage_ctx* ctx);
 /// `mirage_image*`. NULL on failure. Caller frees with `mirage_free_image`.
 mirage_image* mirage_generate(mirage_ctx* ctx, const mirage_gen_params* params);
 
+/// A small, approximate RGB(A) projection of one denoising step. Borrowed
+/// memory is valid only until this synchronous callback returns. Do not
+/// re-enter generation from the callback. Unsupported models may skip it.
+typedef void (*mirage_preview_cb)(int32_t step, const uint8_t* pixels,
+                                  int32_t width, int32_t height, int32_t channels,
+                                  void* user_data);
+
+/// Preview registration lasts only for this image call. A null callback
+/// disables projections and has the same behavior as mirage_generate.
+mirage_image* mirage_generate_with_preview(mirage_ctx* ctx, const mirage_gen_params* params,
+                                          int32_t interval, mirage_preview_cb preview,
+                                          void* user_data);
+
 /// Release an image returned by `mirage_generate`.
 void mirage_free_image(mirage_image* img);
 

@@ -14,6 +14,7 @@ _mirage_ctx_cancel
 _mirage_generate_frames
 _mirage_free_frames
 _mirage_generate
+_mirage_generate_with_preview
 _mirage_free_image
 _mirage_last_error
 _mirage_version

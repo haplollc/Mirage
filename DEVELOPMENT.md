@@ -68,17 +68,21 @@ MIRAGE_TEST_MODELS_DIR=~/Downloads/kiln-models \
     swift test --filter MirageHeavyIntegrationTests
 ```
 
-Heavy tests produce a small (256×256, 4 steps) image to `$TMPDIR/kiln-tiny.png` for human eyeballing.
+Set `MIRAGE_TEST_OUTPUT` to save the tiny test image for inspection. To test projection callback isolation, ownership and cleanup with a synthetic sampler and no weights, run the standalone harness from this package.
+
+```bash
+./Scripts/test-preview.sh
+MIRAGE_SANITIZER=thread ./Scripts/test-preview.sh
+```
+
+The harness uses the same C++ wrapper as the app. It interleaves 600 plain, successful and failed requests on six threads. It checks the callback context, invalid frames and clearing the global callback on every exit. It does not evaluate model output.
 
 ## Releasing
 
-1. Bump the version in `Sources/CMirage/sd/MirageC.cpp::mirage_version()`.
-2. `./Scripts/build-xcframework.sh` — produces `Frameworks/sdcpp.xcframework`.
-3. `cd Frameworks && zip -r sdcpp.xcframework.zip sdcpp.xcframework`
-4. `swift package compute-checksum sdcpp.xcframework.zip` — copy the hash.
-5. Update `Package.swift`'s `binaryTarget(url:checksum:)` (replace the local-path mode).
-6. `git tag X.Y.Z && git push origin X.Y.Z`
-7. `gh release create X.Y.Z sdcpp.xcframework.zip --title "Mirage X.Y.Z" --notes "…"`
+1. Bump `mirage_version()` in `Sources/CMirage/sd/MirageC.cpp`, the version test and the matching `sdcpp-X.Y.Z` tag in `Scripts/fetch-xcframework.sh`. Keep the exported symbol list in sync with the header.
+2. Run `./Scripts/build-xcframework.sh all` for Apple Silicon, iOS devices and the iOS simulator. Run `swift test` and the native harness.
+3. Stage a fresh archive from `Frameworks/sdcpp.xcframework` with `ditto -c -k --keepParent`. Verify the contents and SHA-256 digest.
+4. If publishing binaries, attach `sdcpp.xcframework.zip` to the matching tag. The package uses a local binary target. The fetch script verifies the release digest, header and exported functions. When that release is unavailable, it builds the pinned sources.
 
 ## Updating stable-diffusion.cpp
 
