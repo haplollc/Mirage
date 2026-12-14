@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 repo=haplollc/Mirage
 tag=sdcpp-0.4.3
 asset=sdcpp.xcframework.zip
+expected=sha256:086859b6203c46ed63cb43bdcb71d7772b214a6454557ebeab0d3a47964ad1b2
 
 from_source() {
     echo "Building $tag from the pinned sources."
@@ -27,6 +28,10 @@ if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
     from_source
     exit
 fi
+if [[ "$digest" != "$expected" ]]; then
+    echo "Release digest differs from the pinned checksum for $tag" >&2
+    exit 1
+fi
 mkdir -p Frameworks
 stage=$(mktemp -d Frameworks/.fetch.XXXXXXXX)
 trap 'rm -r "$stage"' EXIT
@@ -39,6 +44,7 @@ if [[ "sha256:$(shasum -a 256 "$stage/$asset" | awk '{print $1}')" != "$digest" 
     exit 1
 fi
 ditto -x -k "$stage/$asset" "$stage/"
+cmp ThirdPartyNotices.txt "$stage/sdcpp.xcframework/ThirdPartyNotices.txt"
 for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
     location="$stage/sdcpp.xcframework/$slice"
     cmp "$location/Headers/MirageC.h" Sources/CMirage/include/MirageC.h

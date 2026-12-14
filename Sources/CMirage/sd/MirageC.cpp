@@ -505,7 +505,7 @@ extern "C" const char* mirage_last_error(void) {
 }
 
 extern "C" const char* mirage_version(void) {
-    return "0.4.2";
+    return "0.4.3";
 }
 
 // MARK: - Progress callback

@@ -17,8 +17,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SD_DIR="$ROOT/Sources/CMirage/vendor/sd-cpp"
 WRAP_DIR="$ROOT/Sources/CMirage"
-OUT_DIR="$ROOT/Frameworks"
+OUT_DIR="${MIRAGE_OUTPUT_DIR:-$ROOT/Frameworks}"
 BUILD_ROOT="$ROOT/.build/xcframework"
+
+# Diagnostics such as __FILE__ must not include the builder's home folder.
+# Escape spaces for Ninja. Direct compiler invocations use the original flag.
+PREFIX_MAP="-ffile-prefix-map=$ROOT=Mirage"
+printf -v MAPPED_PATH "%q" "$PREFIX_MAP"
 
 mkdir -p "$OUT_DIR" "$BUILD_ROOT"
 
@@ -67,10 +72,14 @@ build_slice() {
     # has a stale ggml-metal kernel set missing bf16 mul_mm + the new fused
     # norm bindings sd.cpp expects. Embedding eliminates the collision.
     if [ "$SYSROOT" = "macos" ]; then
+        # A distributed library must also run on first-generation Apple
+        # Silicon. ggml's host detection otherwise emits newer instructions
+        # when the release archive is built on M2 and later.
         cmake -S "$SD_DIR" -B "$BUILD_DIR" \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSD_METAL=ON \
+            -DGGML_NATIVE=OFF \
             -DGGML_METAL=ON \
             -DGGML_METAL_EMBED_LIBRARY=ON \
             -DSD_BUILD_EXAMPLES=OFF \
@@ -80,12 +89,15 @@ build_slice() {
             -DSD_WEBM=OFF \
             -DCMAKE_OSX_ARCHITECTURES="$ARCHS" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$CMAKE_OSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_C_FLAGS="$MAPPED_PATH -mcpu=apple-m1" \
+            -DCMAKE_CXX_FLAGS="$MAPPED_PATH -mcpu=apple-m1" \
             $EXTRA_CMAKE
     else
         cmake -S "$SD_DIR" -B "$BUILD_DIR" \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSD_METAL=ON \
+            -DGGML_NATIVE=OFF \
             -DGGML_METAL=ON \
             -DGGML_METAL_EMBED_LIBRARY=ON \
             -DSD_BUILD_EXAMPLES=OFF \
@@ -97,8 +109,8 @@ build_slice() {
             -DCMAKE_OSX_SYSROOT="$SYSROOT" \
             -DCMAKE_OSX_ARCHITECTURES="$ARCHS" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$CMAKE_OSX_DEPLOYMENT_TARGET" \
-            -DCMAKE_C_FLAGS="-fembed-bitcode" \
-            -DCMAKE_CXX_FLAGS="-fembed-bitcode" \
+            -DCMAKE_C_FLAGS="-fembed-bitcode $MAPPED_PATH" \
+            -DCMAKE_CXX_FLAGS="-fembed-bitcode $MAPPED_PATH" \
             $EXTRA_CMAKE
     fi
 
@@ -123,7 +135,7 @@ build_slice() {
             TARGET_FLAG="-target arm64-apple-ios$CMAKE_OSX_DEPLOYMENT_TARGET-simulator"
             ;;
     esac
-    clang++ -c -std=c++17 -O2 \
+    clang++ -c "$PREFIX_MAP" -std=c++17 -O2 \
         $SDK_FLAG $TARGET_FLAG \
         -I"$WRAP_DIR/include" \
         -I"$SD_DIR/include" \
@@ -147,7 +159,7 @@ build_slice() {
     # Give the speech type its own name in every speech translation unit.
     local TTS_FLAGS=(-DQWEN_STATIC -DBPETokenizer=MirageSpeechBPETokenizer)
     for src in qwen pipeline-tts pipeline-codec; do
-        clang++ -c -std=c++17 -O3 -DNDEBUG "${TTS_FLAGS[@]}" \
+        clang++ -c "$PREFIX_MAP" -std=c++17 -O3 -DNDEBUG "${TTS_FLAGS[@]}" \
             $SDK_FLAG $TARGET_FLAG \
             -I"$TTS_DIR/src" -I"$TTS_GEN" \
             -I"$SD_DIR/ggml/include" \
@@ -155,7 +167,7 @@ build_slice() {
             -o "$BUILD_DIR/qwentts-$src.o"
         TTS_OBJS+=("$BUILD_DIR/qwentts-$src.o")
     done
-    clang++ -c -std=c++17 -O2 "${TTS_FLAGS[@]}" \
+    clang++ -c "$PREFIX_MAP" -std=c++17 -O2 "${TTS_FLAGS[@]}" \
         $SDK_FLAG $TARGET_FLAG \
         -I"$WRAP_DIR/include" \
         -I"$TTS_DIR/src" \
@@ -264,6 +276,16 @@ XC_ARGS=()
 for slice in macos-arm64 ios-arm64 ios-sim; do
     LIB="$BUILD_ROOT/$slice/libmirage-sdcpp.a"
     if [[ -f "$LIB" ]] && contains_api "$LIB"; then
+        if LC_ALL=C grep -aFq "$ROOT/" "$LIB"; then
+            # A platform-only build may encounter a cached slice from
+            # before the prefix map was added. Exclude that other platform.
+            if [[ "$WHICH" == ios && "$slice" == macos-arm64 ]] ||
+               [[ "$WHICH" == macos && "$slice" != macos-arm64 ]]; then
+                continue
+            fi
+            echo "A local source path remains in $slice. Rebuild all slices." >&2
+            exit 1
+        fi
         XC_ARGS+=(-library "$LIB" -headers "$WRAP_DIR/include")
     fi
 done

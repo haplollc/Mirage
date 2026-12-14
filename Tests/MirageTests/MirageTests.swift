@@ -27,7 +27,7 @@ final class MirageSmokeTests: XCTestCase {
 
     func testNativeVersionStringIsWellFormed() {
         let v = Mirage.nativeVersion
-        XCTAssertEqual(v, "0.4.2", "Rebuild the native engine with Scripts/build-xcframework.sh")
+        XCTAssertEqual(v, "0.4.3", "Rebuild the native engine with Scripts/build-xcframework.sh")
         // Expect MAJOR.MINOR.PATCH.
         XCTAssertEqual(v.split(separator: ".").count, 3, "version not in semver shape: \(v)")
     }

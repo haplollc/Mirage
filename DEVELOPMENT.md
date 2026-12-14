@@ -81,8 +81,8 @@ The harness uses the same C++ wrapper as the app. It interleaves 600 plain, succ
 
 1. Bump `mirage_version()` in `Sources/CMirage/sd/MirageC.cpp`, the version test and the matching `sdcpp-X.Y.Z` tag in `Scripts/fetch-xcframework.sh`. Keep the exported symbol list in sync with the header.
 2. Run `./Scripts/build-xcframework.sh all` for Apple Silicon, iOS devices and the iOS simulator. Run `swift test` and the native harness.
-3. Stage a fresh archive from `Frameworks/sdcpp.xcframework` with `ditto -c -k --keepParent`. Verify the contents and SHA-256 digest.
-4. If publishing binaries, attach `sdcpp.xcframework.zip` to the matching tag. The package uses a local binary target. The fetch script verifies the release digest, header and exported functions. When that release is unavailable, it builds the pinned sources.
+3. Check `ThirdPartyNotices.txt` against the pinned dependencies. Use `./Scripts/package-xcframework.sh` to check exports, reject local build paths and bundle the notices. Inspect the archive and pin its SHA-256 as `expected` in the fetch script before committing.
+4. If publishing binaries, attach `sdcpp.xcframework.zip` to the matching tag. The package uses a local binary target. The fetch script compares GitHub’s digest and the downloaded file against the pin. It checks the notices, header and exported functions before replacing the current framework. When that release is unavailable, it builds the pinned sources.
 
 ## Updating stable-diffusion.cpp
 
