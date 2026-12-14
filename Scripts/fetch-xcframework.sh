@@ -22,8 +22,10 @@ if ! command -v gh >/dev/null; then
     exit
 fi
 
-digest=$(gh release view "$tag" --repo "$repo" --json assets \
-    -q '.assets[] | select(.name == "sdcpp.xcframework.zip") | .digest' 2>/dev/null || true)
+# Older gh releases omit the digest when converting release view --json.
+# The REST endpoint preserves GitHub's asset metadata across CLI versions.
+digest=$(gh api "repos/$repo/releases/tags/$tag" \
+    --jq '.assets[] | select(.name == "sdcpp.xcframework.zip") | .digest' 2>/dev/null || true)
 if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
     from_source
     exit
